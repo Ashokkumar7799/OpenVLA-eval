@@ -1,0 +1,101 @@
+{
+  "dataset": {
+    "cams": ["cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist"],
+    "fps": 50,
+    "frames_per_episode": 400,
+    "raw_width": 640,
+    "raw_height": 480,
+    "mosaic_tile_width": 320,
+    "mosaic_tile_height": 240
+  },
+  "vace_models": {
+    "1.3b": "Wan-AI/Wan2.1-VACE-1.3B-diffusers",
+    "14b": "Wan-AI/Wan2.1-VACE-14B-diffusers",
+    "wan22_fun_14b": "Pyros13/Wan2.2-VACE-Fun-A14B-Diffusers"
+  },
+  "sam2": {
+    "checkpoint_name": "sam2.1_hiera_small.pt",
+    "model_cfg": "configs/sam2.1/sam2.1_hiera_s.yaml",
+    "download_url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt"
+  },
+  "camera_prompts_norm": {
+    "cam_high": {
+      "cup": [[0.33, 0.20]],
+      "screwdriver": [[0.61, 0.75]],
+      "robot": [[0.07, 0.47], [0.93, 0.45]]
+    },
+    "cam_low": {
+      "cup": [],
+      "screwdriver": [],
+      "robot": []
+    },
+    "cam_left_wrist": {
+      "cup": [],
+      "screwdriver": [],
+      "robot": []
+    },
+    "cam_right_wrist": {
+      "cup": [],
+      "screwdriver": [],
+      "robot": []
+    }
+  },
+  "profiles": [
+    {
+      "name": "wood_red",
+      "desc": "Oak Wood Grain Tabletop + Red Screwdriver + Red Cup (Primary OOD Target)",
+      "bg_style": "wood",
+      "vace_prompt": "realistic light oak wood grain workbench tabletop in a well-lit robotics lab, natural matte wood texture, crisp soft studio lighting, fixed overhead camera, preserve exact shadows, static scene",
+      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "screwdriver_lab": {"a_target": 58.0, "b_target": 42.0, "l_scale": 0.78, "strength": 1.0},
+      "cup_lab": {"a_target": 52.0, "b_target": 36.0, "l_scale": 0.85, "strength": 1.0},
+      "lighting": {"gamma": 1.03, "temp_shift": 6.0}
+    },
+    {
+      "name": "granite_green_white",
+      "desc": "Speckled Gray Granite Tabletop + Forest Green Screwdriver + White Cup",
+      "bg_style": "granite",
+      "vace_prompt": "realistic speckled gray granite stone workbench tabletop in a clean robotics lab, cool neutral overhead LED lighting, fixed camera, natural surface micro-texture, preserve exact shadows",
+      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "screwdriver_lab": {"a_target": -44.0, "b_target": 30.0, "l_scale": 0.72, "strength": 1.0},
+      "cup_lab": {"a_target": 0.0, "b_target": 0.0, "l_scale": 1.08, "strength": 0.92},
+      "lighting": {"gamma": 0.97, "temp_shift": -6.0}
+    },
+    {
+      "name": "walnut_orange_gray",
+      "desc": "Warm Walnut Tabletop + Deep Orange Screwdriver + Slate Gray Cup",
+      "bg_style": "walnut",
+      "vace_prompt": "rich warm dark walnut wood workbench tabletop in a modern robotics laboratory, warm diffused studio key light, subtle wood grain, fixed camera, preserve shadows",
+      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "screwdriver_lab": {"a_target": 38.0, "b_target": 54.0, "l_scale": 0.86, "strength": 1.0},
+      "cup_lab": {"a_target": 0.0, "b_target": 0.0, "l_scale": 0.68, "strength": 0.95},
+      "lighting": {"gamma": 1.00, "temp_shift": 9.0}
+    },
+    {
+      "name": "slate_charcoal_yellow",
+      "desc": "Matte Slate Tabletop + Charcoal Screwdriver + Yellow Cup",
+      "bg_style": "slate",
+      "vace_prompt": "textured blue-gray matte slate laboratory tabletop with subtle fine mineral grain, bright cool studio lighting, fixed camera, preserve exact shadows",
+      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "screwdriver_lab": {"a_target": 0.0, "b_target": 0.0, "l_scale": 0.42, "strength": 1.0},
+      "cup_lab": {"a_target": -6.0, "b_target": 62.0, "l_scale": 1.02, "strength": 1.0},
+      "lighting": {"gamma": 1.06, "temp_shift": -5.0}
+    },
+    {
+      "name": "concrete_purple_cyan",
+      "desc": "Brushed Concrete Tabletop + Purple Screwdriver + Cyan Cup",
+      "bg_style": "concrete",
+      "vace_prompt": "smooth brushed architectural concrete workbench tabletop in a bright robotics studio, balanced soft daylight, subtle surface imperfections, fixed camera, preserve exact shadows",
+      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "screwdriver_lab": {"a_target": 44.0, "b_target": -44.0, "l_scale": 0.78, "strength": 1.0},
+      "cup_lab": {"a_target": -36.0, "b_target": -18.0, "l_scale": 0.98, "strength": 1.0},
+      "lighting": {"gamma": 0.99, "temp_shift": 1.0}
+    }
+  ],
+  "qa_thresholds": {
+    "min_robot_obj_iou": 0.98,
+    "max_edge_shift_px": 1.5,
+    "min_recolor_delta_e": 12.0,
+    "max_flicker_ratio": 1.45
+  }
+}

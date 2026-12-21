@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""
+Part 1: Pure-Python Action-Preserving 4-Camera Video Augmentation Pipeline
+==========================================================================
+ZERO ComfyUI JSON workflows. Designed for Google Colab L4 (24 GB) & local testing.
+
+4 Resumable Stages:
+  1. extract  — Exact AV1 decoding via PyAV (OpenCV fallback) -> 400 frames/cam @ 50 Hz
+  2. segment  — SAM 2.1 Video Predictor (or local heuristic fallback) -> robot,
+                screwdriver, cup, and protected bg_table masks + frame-0 preview overlay
+  3. augment  — Layer 1: Luminance-preserving CIE-LAB recolor (0.00 px drift) on objects
+                Layer 2: Masked tabletop/lighting via Diffusers WanVACEPipeline (`--bg_mode vace`)
+                         OR fast shadow-preserving PBR texture swap (`--bg_mode pbr_fast`)
+                Layer 3: Hard pixel-lock composite of original robot + recolored objects
+  4. verify   — Quantitative Action-Invariance QA Gate (IoU, Canny edge shift, flicker, Delta-E)
+                + exports synchronized 640x480 2x2 50 Hz MP4 mosaic & side-by-side preview
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+from tqdm import tqdm
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = str(REPO_ROOT / "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+try:
+    from physical_ai.paths import resolve_default_augmented_dir, resolve_local_dataset_dir
+except Exception:
+    def resolve_local_dataset_dir() -> str:
+        return os.environ.get("ALOHA_DATASET_DIR", str(REPO_ROOT / "data" / "aloha_static_screw_driver"))
+
+    def resolve_default_augmented_dir() -> str:
+        return os.environ.get("ALOHA_AUGMENTED_DIR", str(REPO_ROOT / "augmented_dataset"))
+
+DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "part1_augmentation.json"
+DEFAULT_CAMS = ["cam_high", "cam_low", "cam_left_wrist", "cam_right_wrist"]
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def round_to_16(val: int) -> int:
+    return max(16, (val // 16) * 16)
+
+
+def snap_wan_frames(n: int) -> int:
+    """Wan VACE requires frame count of form 4*k + 1."""
+    if n < 5:
+        return 5
+    return ((n - 1) // 4) * 4 + 1
+
+
+def write_video_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float = 50.0) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames_bgr[0].shape[:2]
+    # Prefer PyAV libx264 (clean browser/Colab playback), fall back to OpenCV mp4v.
+    try:
+        import av
+
+        container = av.open(str(out_path), mode="w")
+        stream = container.add_stream("libx264", rate=int(round(fps)))
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "18", "preset": "veryfast"}
+        for bgr in frames_bgr:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            vf = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            for packet in stream.encode(vf):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+        container.close()
+        return
+    except Exception:
+        pass
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(out_path), fourcc, fps, (w, h))
+    for bgr in frames_bgr:
+        writer.write(bgr)
+    writer.release()
+
+
+def read_episode_frames_av(video_path: Path, start_frame: int, count: int) -> list[np.ndarray]:
+    """Exact sequential AV1/H264 decode using PyAV (avoids OpenCV GOP seek drift)."""
+    import av
+
+    frames: list[np.ndarray] = []
+    end_frame = start_frame + count
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        for idx, frame in enumerate(container.decode(stream)):
+            if idx < start_frame:
+                continue
+            if idx >= end_frame:
+                break
+            frames.append(frame.to_ndarray(format="bgr24"))
+    return frames
+
+
+def read_episode_frames_cv2(video_path: Path, start_frame: int, count: int) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    frames: list[np.ndarray] = []
+    for _ in range(count):
+        ok, img = cap.read()
+        if not ok:
+            break
+        frames.append(img)
+    cap.release()
+    return frames
+
+
+def extract_episode_camera(video_path: Path, out_dir: Path, start_frame: int, count: int, overwrite: bool = False) -> list[Path]:
+    existing = sorted(out_dir.glob("*.jpg"))
+    if len(existing) == count and not overwrite:
+        return existing
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.jpg"):
+        old.unlink()
+
+    try:
+        frames = read_episode_frames_av(video_path, start_frame, count)
+        if len(frames) < count:
+            raise RuntimeError(f"PyAV decoded {len(frames)}/{count} frames")
+    except Exception as exc:
+        print(f"  [extract] PyAV fallback ({exc}) -> OpenCV for {video_path.name}")
+        frames = read_episode_frames_cv2(video_path, start_frame, count)
+
+    if len(frames) == 0:
+        raise RuntimeError(f"Zero frames decoded from {video_path} starting at {start_frame}")
+
+    paths: list[Path] = []
+    for i, img in enumerate(frames):
+        p = out_dir / f"{i:06d}.jpg"
+        cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        paths.append(p)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Segmentation (SAM 2.1 Video Predictor + Auto-Heuristic Fallback)
+# ---------------------------------------------------------------------------
+
+def detect_auto_masks_heuristic(bgr: np.ndarray, cam_name: str = "") -> dict[str, np.ndarray]:
+    """
+    Fast classical CV mask estimator calibrated for ALOHA static screwdriver scenes.
+    Used for:
+      - zero-GPU local smoke tests (`--seg_backend heuristic`)
+      - automatic frame-0 prompt seeding for SAM 2.1 when a camera has no manual clicks.
+    """
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    b_ch, g_ch, r_ch = bgr[:, :, 0].astype(np.int16), bgr[:, :, 1].astype(np.int16), bgr[:, :, 2].astype(np.int16)
+
+    # 1. Blue cup: strong cyan/blue hue & saturation (excluding pale table glare)
+    cup = (hh >= 86) & (hh <= 122) & (ss >= 65) & (vv >= 55)
+    cup = cv2.morphologyEx(cup.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    cup = cv2.morphologyEx(cup, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)).astype(bool)
+
+    # 2. Yellow/cream screwdriver handle: bright warm/cream blob away from cup & tape border
+    warm_cream = (
+        (vv >= 180)
+        & (r_ch - b_ch >= 8)
+        & (g_ch - b_ch >= 8)
+        & (~cup)
+    )
+    yellow_sat = (hh >= 14) & (hh <= 45) & (ss >= 28) & (vv >= 110) & (~cup)
+    screw_cand = (warm_cream | yellow_sat).astype(np.uint8)
+    screw_cand = cv2.morphologyEx(screw_cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    screw_cand = cv2.morphologyEx(screw_cand, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+    # Reject large flat border/wall regions & tiny speckles
+    screw = np.zeros((h, w), dtype=bool)
+    num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(screw_cand)
+    for lbl in range(1, num_l):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        cx, cy = centroids[lbl]
+        if area < 80 or area > int(0.08 * h * w):
+            continue
+        # On overhead view, reject far-edge bright gripper mounts and central straight white strip
+        if cam_name == "cam_high":
+            if cx < 0.14 * w or cx > 0.86 * w or cy < 0.08 * h:
+                continue
+            aspect = max(bw, bh) / max(1.0, min(bw, bh))
+            if aspect > 7.5:
+                continue
+        screw |= (labels == lbl)
+
+    # 3. Robot arms / grippers: strong edge-rich dark/white assemblies entering from left/right/bottom
+    # In overhead view, protect side margins aggressively so arms stay untouched.
+    robot = np.zeros((h, w), dtype=bool)
+    if cam_name == "cam_high":
+        # Detect bright white 3D-printed gripper tips near edges + attached dark linkages
+        white_gripper = (ss < 40) & (vv > 210)
+        gray_val = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray_val, 50, 140)
+        side_zone = np.zeros((h, w), dtype=bool)
+        side_zone[:, : int(0.22 * w)] = True
+        side_zone[:, int(0.78 * w) :] = True
+        # Grow from white gripper zones & dark structural edge regions in side zone
+        seed = (white_gripper | (edges > 0) | (vv < 65)) & side_zone
+        robot = cv2.dilate(seed.astype(np.uint8), np.ones((9, 9), np.uint8), iterations=1).astype(bool)
+        robot &= (~cup) & (~screw)
+        # Keep also any bright white gripper moving inward connected to border edges
+        white_in = cv2.morphologyEx(white_gripper.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        num_r, lbl_r, st_r, _ = cv2.connectedComponentsWithStats(white_in)
+        for lbl in range(1, num_r):
+            x, y, bw, bh, area = st_r[lbl]
+            if area > 400 and (x < 0.05 * w or (x + bw) > 0.95 * w):
+                comp = (lbl_r == lbl)
+                robot |= cv2.dilate(comp.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1).astype(bool)
+        robot &= (~cup) & (~screw)
+    else:
+        # For wrist/low cams, protect dark/high-contrast robot hardware around frame border
+        gray_val = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray_val, 60, 160)
+        dark_struct = (vv < 55) & (ss < 80)
+        white_grip = (vv > 210) & (ss < 35)
+        robot = cv2.dilate((dark_struct | white_grip | (edges > 0)).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        robot &= (~cup) & (~screw)
+
+    # 4. Protected tabletop/background editable region (dilate exclusion halo to avoid bleed)
+    fg = robot | cup | screw
+    fg_halo = cv2.dilate(fg.astype(np.uint8), np.ones((11, 11), np.uint8), iterations=1).astype(bool)
+    bg_table = ~fg_halo
+    return {
+        "robot": robot,
+        "screwdriver": screw,
+        "cup": cup,
+        "bg_table": bg_table,
+    }
+
+
+def _seed_points_from_mask(mask: np.ndarray, max_pts: int = 2) -> list[list[float]]:
+    h, w = mask.shape[:2]
+    num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    comps = []
+    for lbl in range(1, num_l):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area >= 80:
+            comps.append((area, centroids[lbl][0] / w, centroids[lbl][1] / h))
+    comps.sort(reverse=True)
+    return [[round(cx, 4), round(cy, 4)] for _, cx, cy in comps[:max_pts]]
+
+
+def run_sam2_video_segment(
+    frame_dir: Path,
+    cam_name: str,
+    cfg: dict[str, Any],
+    sam2_ckpt: Path,
+    num_frames: int,
+    device: str = "cuda",
+) -> dict[str, np.ndarray]:
+    """Runs Meta SAM 2.1 Video Predictor across all frames of one camera view."""
+    import torch
+    from sam2.build_sam import build_sam2_video_predictor
+
+    frame0 = cv2.imread(str(frame_dir / "000000.jpg"))
+    h, w = frame0.shape[:2]
+    auto_m = detect_auto_masks_heuristic(frame0, cam_name=cam_name)
+
+    prompts = dict(cfg.get("camera_prompts_norm", {}).get(cam_name, {}))
+    # Fill any empty prompt lists automatically from frame-0 heuristic detections
+    obj_specs = [
+        (1, "cup", prompts.get("cup") or _seed_points_from_mask(auto_m["cup"], max_pts=2)),
+        (2, "screwdriver", prompts.get("screwdriver") or _seed_points_from_mask(auto_m["screwdriver"], max_pts=2)),
+        (3, "robot", prompts.get("robot") or _seed_points_from_mask(auto_m["robot"], max_pts=3)),
+    ]
+
+    active_specs = [(oid, name, pts) for oid, name, pts in obj_specs if len(pts) > 0]
+    masks_out = {
+        "robot": np.zeros((num_frames, h, w), dtype=bool),
+        "screwdriver": np.zeros((num_frames, h, w), dtype=bool),
+        "cup": np.zeros((num_frames, h, w), dtype=bool),
+    }
+
+    if not active_specs:
+        print(f"  [SAM2] No seed objects found for {cam_name}; defaulting bg_table=all")
+        masks_out["bg_table"] = np.ones((num_frames, h, w), dtype=bool)
+        return masks_out
+
+    model_cfg = cfg["sam2"]["model_cfg"]
+    predictor = build_sam2_video_predictor(model_cfg, str(sam2_ckpt), device=torch.device(device))
+    id_to_name = {oid: name for oid, name, _ in active_specs}
+
+    use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    autocast_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    with torch.inference_mode(), torch.autocast("cuda" if device.startswith("cuda") else "cpu", dtype=autocast_dtype):
+        state = predictor.init_state(video_path=str(frame_dir))
+        for oid, name, norm_pts in active_specs:
+            px_pts = np.array([[p[0] * w, p[1] * h] for p in norm_pts], dtype=np.float32)
+            labels = np.ones(len(px_pts), dtype=np.int32)
+            predictor.add_new_points_or_box(state, frame_idx=0, obj_id=oid, points=px_pts, labels=labels)
+            print(f"  [SAM2] {cam_name} seeded {name} (id={oid}) with {len(px_pts)} pt(s): {px_pts.astype(int).tolist()}")
+
+        for f_idx, obj_ids, mask_logits in predictor.propagate_in_video(state):
+            if f_idx >= num_frames:
+                break
+            for i, oid in enumerate(obj_ids):
+                name = id_to_name.get(int(oid))
+                if name is not None:
+                    m = (mask_logits[i] > 0.0).squeeze().detach().cpu().numpy().astype(bool)
+                    masks_out[name][f_idx] = m
+
+    # Release GPU memory before moving to next camera / VACE stage
+    del predictor
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    # Build protected editable background mask with safety margin around fg
+    bg = np.zeros((num_frames, h, w), dtype=bool)
+    kernel = np.ones((11, 11), np.uint8)
+    for f_idx in range(num_frames):
+        fg = masks_out["robot"][f_idx] | masks_out["screwdriver"][f_idx] | masks_out["cup"][f_idx]
+        fg_halo = cv2.dilate(fg.astype(np.uint8), kernel, iterations=1).astype(bool)
+        bg[f_idx] = ~fg_halo
+    masks_out["bg_table"] = bg
+    return masks_out
+
+
+def run_heuristic_video_segment(frame_paths: list[Path], cam_name: str) -> dict[str, np.ndarray]:
+    frame0 = cv2.imread(str(frame_paths[0]))
+    h, w = frame0.shape[:2]
+    n = len(frame_paths)
+    masks = {
+        "robot": np.zeros((n, h, w), dtype=bool),
+        "screwdriver": np.zeros((n, h, w), dtype=bool),
+        "cup": np.zeros((n, h, w), dtype=bool),
+        "bg_table": np.zeros((n, h, w), dtype=bool),
+    }
+    for i, fp in enumerate(frame_paths):
+        m = detect_auto_masks_heuristic(cv2.imread(str(fp)), cam_name=cam_name)
+        for k in masks:
+            masks[k][i] = m[k]
+    return masks
+
+
+def save_mask_overlay(frame_bgr: np.ndarray, masks_t: dict[str, np.ndarray], out_path: Path, title: str = "") -> None:
+    vis = frame_bgr.astype(np.float32).copy()
+    # Blue = robot, Red = screwdriver, Green = cup, subtle yellow tint = untouched bg halo
+    overlays = [
+        (masks_t["robot"], np.array([255, 110, 40], np.float32), 0.42),
+        (masks_t["screwdriver"], np.array([40, 40, 255], np.float32), 0.55),
+        (masks_t["cup"], np.array([40, 230, 80], np.float32), 0.45),
+    ]
+    for m, color, alpha in overlays:
+        vis[m] = vis[m] * (1.0 - alpha) + color * alpha
+    out = np.clip(vis, 0, 255).astype(np.uint8)
+    if title:
+        cv2.putText(out, title, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), out)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3A: Deterministic Sub-Pixel CIE-LAB Object Recoloring (0.00 px drift)
+# ---------------------------------------------------------------------------
+
+def recolor_lab_masked(bgr: np.ndarray, mask: np.ndarray, spec: dict[str, Any]) -> np.ndarray:
+    """
+    Luminance-preserving CIE-LAB recoloring inside `mask`.
+    Preserves specular highlights, shadows, and exact sub-pixel edges (0.00 px shift).
+    """
+    if not np.any(mask) or not spec:
+        return bgr
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # Soft 2 px feather inside mask boundary to eliminate harsh aliasing
+    soft = cv2.GaussianBlur(mask.astype(np.float32), (3, 3), 0.8)
+    soft = np.clip(soft * spec.get("strength", 1.0), 0.0, 1.0)
+    # OpenCV LAB: L in [0..255], a,b in [0..255] centered at 128
+    l_scale = float(spec.get("l_scale", 1.0))
+    a_dst = 128.0 + float(spec.get("a_target", 0.0))
+    b_dst = 128.0 + float(spec.get("b_target", 0.0))
+
+    lab[:, :, 0] = lab[:, :, 0] * (1.0 - soft) + np.clip(lab[:, :, 0] * l_scale, 0.0, 255.0) * soft
+    # Modulate target chroma subtly by local luminance so highlights stay realistic
+    l_norm = np.clip(lab[:, :, 0] / 215.0, 0.45, 1.10)
+    # Roll off chroma on pure specular glare (L > 240)
+    glare_damp = np.clip((252.0 - lab[:, :, 0]) / 24.0, 0.25, 1.0)
+    eff_a = 128.0 + (a_dst - 128.0) * l_norm * glare_damp
+    eff_b = 128.0 + (b_dst - 128.0) * l_norm * glare_damp
+
+    lab[:, :, 1] = lab[:, :, 1] * (1.0 - soft) + np.clip(eff_a, 0.0, 255.0) * soft
+    lab[:, :, 2] = lab[:, :, 2] * (1.0 - soft) + np.clip(eff_b, 0.0, 255.0) * soft
+    return cv2.cvtColor(np.clip(lab, 0.0, 255.0).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def apply_studio_lighting(bgr: np.ndarray, lighting: dict[str, Any]) -> np.ndarray:
+    gamma = float(lighting.get("gamma", 1.0))
+    temp = float(lighting.get("temp_shift", 0.0))
+    if gamma == 1.0 and temp == 0.0:
+        return bgr
+    f = bgr.astype(np.float32)
+    if gamma != 1.0:
+        f = 255.0 * np.power(np.clip(f / 255.0, 0.0, 1.0), 1.0 / gamma)
+    if temp > 0:
+        f[:, :, 2] += temp * 1.2
+        f[:, :, 0] -= temp * 0.8
+    elif temp < 0:
+        f[:, :, 0] -= temp * 1.2
+        f[:, :, 2] += temp * 0.8
+    return np.clip(f, 0.0, 255.0).astype(np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3B: Tabletop Material Generators (`pbr_fast` & `WanVACEPipeline`)
+# ---------------------------------------------------------------------------
+
+def make_procedural_tabletop(style: str, h: int, w: int, seed: int = 42) -> np.ndarray:
+    """Generates a deterministic, flicker-free PBR tabletop texture (wood/granite/walnut/slate/concrete)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    if style in ("wood", "walnut"):
+        # Multi-frequency grain lines + slight knot wave
+        warp = 10.0 * np.sin(xx / 62.0) + 4.0 * np.sin(yy / 48.0 + xx / 110.0)
+        grain = 0.5 + 0.5 * np.sin((yy + warp) * 0.34)
+        fine = 0.5 + 0.5 * np.sin((yy + warp * 0.4) * 1.35)
+        n = cv2.GaussianBlur(rng.normal(0.0, 1.0, (h, w)).astype(np.float32), (1, 15), 2.5)
+        tex = np.clip(0.55 * grain + 0.30 * fine + 0.15 * (0.5 + 0.25 * n), 0.0, 1.0)
+        if style == "wood":
+            base_low = np.array([72, 118, 168], np.float32)   # BGR oak dark
+            base_hi = np.array([124, 178, 224], np.float32)   # BGR oak light
+        else:
+            base_low = np.array([34, 52, 86], np.float32)     # BGR walnut dark
+            base_hi = np.array([66, 98, 146], np.float32)     # BGR walnut light
+        out = base_low[None, None, :] * (1.0 - tex[:, :, None]) + base_hi[None, None, :] * tex[:, :, None]
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    if style == "granite":
+        low = cv2.GaussianBlur(rng.uniform(0.0, 1.0, (h, w)).astype(np.float32), (9, 9), 2.0)
+        speck = rng.uniform(0.0, 1.0, (h, w)).astype(np.float32)
+        dark_fleck = (speck < 0.12).astype(np.float32)
+        light_fleck = (speck > 0.90).astype(np.float32)
+        g = np.clip(110.0 + 48.0 * low - 55.0 * dark_fleck + 55.0 * light_fleck, 40, 225)
+        return np.stack([g * 1.02, g, g * 0.98], axis=-1).astype(np.uint8)
+
+    if style == "slate":
+        n1 = cv2.GaussianBlur(rng.normal(0.0, 1.0, (h, w)).astype(np.float32), (17, 17), 4.0)
+        n2 = cv2.GaussianBlur(rng.normal(0.0, 1.0, (h, w)).astype(np.float32), (5, 5), 1.2)
+        v = np.clip(88.0 + 18.0 * n1 + 9.0 * n2, 48, 150)
+        return np.stack([v * 1.12, v * 1.01, v * 0.92], axis=-1).astype(np.uint8)
+
+    # Default: brushed concrete
+    n1 = cv2.GaussianBlur(rng.normal(0.0, 1.0, (h, w)).astype(np.float32), (21, 5), 3.0)
+    n2 = cv2.GaussianBlur(rng.normal(0.0, 1.0, (h, w)).astype(np.float32), (5, 5), 1.0)
+    v = np.clip(142.0 + 22.0 * n1 + 8.0 * n2, 85, 210)
+    return np.stack([v, v * 1.01, v * 1.02], axis=-1).astype(np.uint8)
+
+
+def blend_pbr_tabletop(orig_bgr: np.ndarray, bg_mask: np.ndarray, texture_bgr: np.ndarray) -> np.ndarray:
+    """
+    Replaces `bg_mask` pixels with `texture_bgr` modulated by the original scene's
+    low-frequency illumination ratio so real robot cast shadows remain intact.
+    """
+    gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    illum = cv2.GaussianBlur(gray, (31, 31), 9.0)
+    bg_vals = illum[bg_mask] if np.any(bg_mask) else illum
+    ref_med = max(25.0, float(np.median(bg_vals)))
+    shade = np.clip(illum / ref_med, 0.45, 1.38)[:, :, None]
+
+    retextured = np.clip(texture_bgr.astype(np.float32) * shade, 0.0, 255.0)
+    soft_bg = cv2.GaussianBlur(bg_mask.astype(np.float32), (7, 7), 1.8)[:, :, None]
+    out = orig_bgr.astype(np.float32) * (1.0 - soft_bg) + retextured * soft_bg
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def load_wan_vace_pipeline(model_id: str, seq_offload: bool = False):
+    """Loads Diffusers WanVACEPipeline configured cleanly for 24 GB L4 VRAM."""
+    import torch
+    from diffusers import AutoencoderKLWan, WanVACEPipeline
+    from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
+
+    print(f"  [VACE] Loading model: {model_id}")
+    vae = AutoencoderKLWan.from_pretrained(model_id, subfolder="vae", torch_dtype=torch.float32)
+    pipe = WanVACEPipeline.from_pretrained(model_id, vae=vae, torch_dtype=torch.bfloat16)
+    pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=3.0)
+
+    if seq_offload:
+        print("  [VACE] Enabling sequential CPU offload (minimum peak VRAM)...")
+        pipe.enable_sequential_cpu_offload()
+    else:
+        print("  [VACE] Enabling model CPU offload (balanced speed/VRAM for L4 24GB)...")
+        pipe.enable_model_cpu_offload()
+    return pipe
+
+
+def run_vace_masked_bg(
+    pipe: Any,
+    frames_bgr: list[np.ndarray],
+    bg_masks: np.ndarray,
+    prompt: str,
+    negative_prompt: str,
+    chunk_frames: int = 49,
+    num_steps: int = 20,
+    guidance_scale: float = 5.0,
+    conditioning_scale: float = 1.0,
+    ref_image_bgr: np.ndarray | None = None,
+    seed: int = 42,
+    stride: int = 1,
+) -> list[np.ndarray]:
+    """
+    Runs pure-Python WanVACEPipeline strictly inside `bg_masks` (white=255 edit, black=0 keep).
+    Processes at subsampled `stride` if requested (e.g. stride=5 -> 81 frames from 400 @ 50Hz),
+    then holds/blends generated background back to full 400 frames for fast L4 execution.
+    """
+    import torch
+
+    total_n = len(frames_bgr)
+    orig_h, orig_w = frames_bgr[0].shape[:2]
+    work_w, work_h = round_to_16(orig_w), round_to_16(orig_h)
+
+    sub_indices = list(range(0, total_n, stride))
+    if sub_indices[-1] != total_n - 1:
+        sub_indices.append(total_n - 1)
+
+    chunk_sz = snap_wan_frames(chunk_frames)
+    gen_sub: list[np.ndarray] = [None] * len(sub_indices)  # type: ignore[list-item]
+    ref_pil = None
+    if ref_image_bgr is not None:
+        ref_pil = Image.fromarray(cv2.cvtColor(cv2.resize(ref_image_bgr, (work_w, work_h)), cv2.COLOR_BGR2RGB))
+
+    pos = 0
+    while pos < len(sub_indices):
+        end = min(len(sub_indices), pos + chunk_sz)
+        cur_idxs = sub_indices[pos:end]
+        pad_needed = 0
+        raw_len = len(cur_idxs)
+        target_len = snap_wan_frames(raw_len)
+        if target_len < raw_len:
+            target_len = snap_wan_frames(raw_len + 4)
+        pad_needed = target_len - raw_len
+
+        vid_pils: list[Image.Image] = []
+        mask_pils: list[Image.Image] = []
+        for idx in cur_idxs:
+            rgb = cv2.cvtColor(cv2.resize(frames_bgr[idx], (work_w, work_h)), cv2.COLOR_BGR2RGB)
+            vid_pils.append(Image.fromarray(rgb))
+            m_u8 = (cv2.resize(bg_masks[idx].astype(np.uint8) * 255, (work_w, work_h), interpolation=cv2.INTER_NEAREST))
+            mask_pils.append(Image.fromarray(m_u8, mode="L"))
+        for _ in range(pad_needed):
+            vid_pils.append(vid_pils[-1])
+            mask_pils.append(mask_pils[-1])
+
+        # Anchor subsequent chunks seamlessly with previous generated first frame inside mask
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "video": vid_pils,
+            "mask": mask_pils,
+            "conditioning_scale": conditioning_scale,
+            "height": work_h,
+            "width": work_w,
+            "num_frames": len(vid_pils),
+            "num_inference_steps": num_steps,
+            "guidance_scale": guidance_scale,
+            "generator": torch.Generator(device="cuda").manual_seed(seed + pos),
+        }
+        if ref_pil is not None:
+            kwargs["reference_images"] = [ref_pil]
+
+        out_frames = pipe(**kwargs).frames[0]
+        for local_i in range(raw_len):
+            arr = np.asarray(out_frames[local_i])
+            if arr.dtype != np.uint8:
+                arr = np.clip(arr * 255.0 if arr.max() <= 1.5 else arr, 0, 255).astype(np.uint8)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            if (bgr.shape[1], bgr.shape[0]) != (orig_w, orig_h):
+                bgr = cv2.resize(bgr, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+            gen_sub[pos + local_i] = bgr
+
+        if pos == 0 and ref_pil is None:
+            # Lock subsequent chunks to chunk-0's first generated tabletop appearance
+            ref_pil = Image.fromarray(cv2.cvtColor(cv2.resize(gen_sub[0], (work_w, work_h)), cv2.COLOR_BGR2RGB))
+
+        pos += max(1, chunk_sz - 1) if end < len(sub_indices) else chunk_sz
+
+    if stride == 1:
+        return gen_sub
+
+    # Linearly interpolate background between generated keyframe indices back to 400 full-rate frames
+    full_bg: list[np.ndarray] = []
+    ptr = 0
+    for f_idx in range(total_n):
+        while ptr + 1 < len(sub_indices) and sub_indices[ptr + 1] <= f_idx:
+            ptr += 1
+        i0 = sub_indices[ptr]
+        if ptr + 1 >= len(sub_indices) or f_idx == i0:
+            full_bg.append(gen_sub[ptr])
+        else:
+            i1 = sub_indices[ptr + 1]
+            alpha = (f_idx - i0) / float(i1 - i0)
+            blended = cv2.addWeighted(gen_sub[ptr], 1.0 - alpha, gen_sub[ptr + 1], alpha, 0.0)
+            full_bg.append(blended)
+    return full_bg
+
+
+def hard_composite_fg(
+    bg_bgr: np.ndarray,
+    orig_bgr: np.ndarray,
+    robot_mask: np.ndarray,
+    screw_mask: np.ndarray,
+    cup_mask: np.ndarray,
+    profile: dict[str, Any],
+) -> np.ndarray:
+    """
+    Re-applies untouched original robot pixels + LAB-recolored objects strictly on top
+    of the augmented background so physical pixel coordinates stay 100.00% locked.
+    """
+    fg_recolored = orig_bgr.copy()
+    fg_recolored = recolor_lab_masked(fg_recolored, screw_mask, profile.get("screwdriver_lab", {}))
+    fg_recolored = recolor_lab_masked(fg_recolored, cup_mask, profile.get("cup_lab", {}))
+
+    fg_mask = robot_mask | screw_mask | cup_mask
+    soft_fg = cv2.GaussianBlur(fg_mask.astype(np.float32), (3, 3), 0.7)[:, :, None]
+    out = bg_bgr.astype(np.float32) * (1.0 - soft_fg) + fg_recolored.astype(np.float32) * soft_fg
+    out = np.clip(out, 0.0, 255.0).astype(np.uint8)
+    return apply_studio_lighting(out, profile.get("lighting", {}))
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Action-Invariance QA Gate
+# ---------------------------------------------------------------------------
+
+def evaluate_action_invariance(
+    orig_frames: list[np.ndarray],
+    aug_frames: list[np.ndarray],
+    masks: dict[str, np.ndarray],
+    sample_step: int = 5,
+) -> dict[str, float]:
+    """
+    Computes objective pixel-lock metrics on robot + manipulated objects:
+      - fg_edge_iou: Canny edge IoU inside robot+object region (1.00 = exact geometry lock)
+      - median_edge_shift_px: Chamfer distance shift between orig & aug edges inside fg
+      - recolor_delta_e: Mean CIE-LAB Delta-E color shift inside screwdriver mask
+      - flicker_ratio: aug temporal L1 diff / orig temporal L1 diff (1.0 = no added flicker)
+    """
+    edge_ious: list[float] = []
+    edge_shifts: list[float] = []
+    delta_es: list[float] = []
+    orig_diffs: list[float] = []
+    aug_diffs: list[float] = []
+
+    n = min(len(orig_frames), len(aug_frames))
+    prev_o = None
+    prev_a = None
+
+    for idx in range(0, n, max(1, sample_step)):
+        o = orig_frames[idx]
+        a = aug_frames[idx]
+        fg = masks["robot"][idx] | masks["screwdriver"][idx] | masks["cup"][idx]
+        if np.any(fg):
+            eo = (cv2.Canny(cv2.cvtColor(o, cv2.COLOR_BGR2GRAY), 60, 150) > 0) & fg
+            ea = (cv2.Canny(cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), 60, 150) > 0) & fg
+            # 1-px dilated edge IoU tolerates lighting gamma tweaks without hiding geometric shifts
+            eo_d = cv2.dilate(eo.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            ea_d = cv2.dilate(ea.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            inter = int((eo & ea_d).sum())
+            union = int((eo | ea).sum())
+            if union > 10 and np.any(eo) and np.any(ea):
+                edge_ious.append(inter / float(union))
+                dt = cv2.distanceTransform((~eo).astype(np.uint8), cv2.DIST_L2, 3)
+                edge_shifts.append(float(np.median(dt[ea])))
+
+        sm = masks["screwdriver"][idx]
+        if int(sm.sum()) > 30:
+            lo = cv2.cvtColor(o, cv2.COLOR_BGR2LAB).astype(np.float32)
+            la = cv2.cvtColor(a, cv2.COLOR_BGR2LAB).astype(np.float32)
+            de = np.linalg.norm(la[sm] - lo[sm], axis=1)
+            delta_es.append(float(np.mean(de)))
+
+        if prev_o is not None and prev_a is not None:
+            orig_diffs.append(float(np.mean(np.abs(o.astype(np.float32) - prev_o.astype(np.float32)))))
+            aug_diffs.append(float(np.mean(np.abs(a.astype(np.float32) - prev_a.astype(np.float32)))))
+        prev_o, prev_a = o, a
+
+    mean_o = float(np.mean(orig_diffs)) if orig_diffs else 1.0
+    mean_a = float(np.mean(aug_diffs)) if aug_diffs else 1.0
+    return {
+        "fg_edge_iou": round(float(np.mean(edge_ious)) if edge_ious else 1.0, 4),
+        "median_edge_shift_px": round(float(np.median(edge_shifts)) if edge_shifts else 0.0, 3),
+        "screwdriver_delta_e": round(float(np.mean(delta_es)) if delta_es else 0.0, 2),
+        "flicker_ratio": round(mean_a / max(0.5, mean_o), 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main CLI Orchestration
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Part 1 Action-Preserving Video Augmentation (Pure Python)")
+    p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    p.add_argument("--dataset_dir", type=str, default=resolve_local_dataset_dir())
+    p.add_argument("--output_dir", type=str, default=resolve_default_augmented_dir())
+    p.add_argument("--episodes", type=int, nargs="+", default=[0])
+    p.add_argument("--profile", type=str, default="wood_red", help="Profile name from config or 'rotate' across all 5")
+    p.add_argument("--views", type=str, nargs="+", default=DEFAULT_CAMS, help="Subset of cameras to run VACE/aug on")
+    p.add_argument("--stage", type=str, nargs="+", default=["all"], choices=["extract", "segment", "augment", "verify", "all"])
+    p.add_argument("--seg_backend", choices=["sam2", "heuristic"], default="sam2")
+    p.add_argument("--sam2_ckpt", type=str, default="/content/checkpoints/sam2.1_hiera_small.pt")
+    p.add_argument("--bg_mode", choices=["pbr_fast", "vace"], default="pbr_fast")
+    p.add_argument("--vace_model", choices=["1.3b", "14b", "wan22_fun_14b"], default="1.3b")
+    p.add_argument("--vace_steps", type=int, default=20)
+    p.add_argument("--vace_chunk_frames", type=int, default=49)
+    p.add_argument("--vace_stride", type=int, default=5, help="Frame stride for VACE (5 -> 81 keyframes from 400 @ 50Hz)")
+    p.add_argument("--seq_offload", action="store_true", help="Use sequential CPU offload for tightest VRAM")
+    p.add_argument("--max_frames", type=int, default=400, help="Frames per episode (default 400 = full 8.0s @ 50Hz)")
+    p.add_argument("--overwrite", action="store_true")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config(args.config)
+    all_cams: list[str] = cfg["dataset"]["cams"]
+    fps = float(cfg["dataset"]["fps"])
+    ep_len = int(cfg["dataset"]["frames_per_episode"])
+    n_frames = min(int(args.max_frames), ep_len)
+    tile_w = int(cfg["dataset"]["mosaic_tile_width"])
+    tile_h = int(cfg["dataset"]["mosaic_tile_height"])
+    profiles_by_name = {p["name"]: p for p in cfg["profiles"]}
+    all_profiles = cfg["profiles"]
+
+    stages = {"extract", "segment", "augment", "verify"} if "all" in args.stage else set(args.stage)
+    out_root = Path(args.output_dir) / "part1_vace"
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    vace_pipe = None
+    if "augment" in stages and args.bg_mode == "vace":
+        model_id = cfg["vace_models"][args.vace_model]
+        vace_pipe = load_wan_vace_pipeline(model_id, seq_offload=args.seq_offload)
+
+    qa_summary: list[dict[str, Any]] = []
+
+    for idx_ep, ep_id in enumerate(args.episodes):
+        t_ep = time.perf_counter()
+        profile = all_profiles[idx_ep % len(all_profiles)] if args.profile == "rotate" else profiles_by_name[args.profile]
+        ep_dir = out_root / f"ep_{ep_id:03d}"
+        start_frame = ep_id * ep_len
+        print(f"\n=== Episode {ep_id:03d} | Profile: {profile['name']} | Mode: {args.bg_mode} | Frames: {n_frames} ===")
+
+        # 1. EXTRACT
+        cam_frame_paths: dict[str, list[Path]] = {}
+        for cam in all_cams:
+            fdir = ep_dir / "frames" / cam
+            if "extract" in stages:
+                vp = Path(args.dataset_dir) / "videos" / f"observation.images.{cam}" / "chunk-000" / "file-000.mp4"
+                if not vp.exists():
+                    raise FileNotFoundError(f"Missing video file: {vp}")
+                print(f"  [extract] {cam} -> frames {start_frame}..{start_frame + n_frames - 1}")
+                cam_frame_paths[cam] = extract_episode_camera(vp, fdir, start_frame, n_frames, overwrite=args.overwrite)
+            else:
+                cam_frame_paths[cam] = sorted(fdir.glob("*.jpg"))[:n_frames]
+                if len(cam_frame_paths[cam]) < n_frames:
+                    raise FileNotFoundError(f"Run --stage extract first for {fdir} (found {len(cam_frame_paths[cam])}/{n_frames})")
+
+        # 2. SEGMENT
+        if "segment" in stages:
+            overlay_tiles: list[np.ndarray] = []
+            for cam in all_cams:
+                mdir = ep_dir / "masks" / cam
+                mdir.mkdir(parents=True, exist_ok=True)
+                out_npz = mdir / "masks.npz"
+                if out_npz.exists() and not args.overwrite:
+                    data = np.load(out_npz)
+                    masks_c = {k: data[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
+                    print(f"  [segment] Reusing cached masks: {out_npz}")
+                elif args.seg_backend == "sam2":
+                    import torch
+
+                    ckpt = Path(args.sam2_ckpt)
+                    if not ckpt.exists():
+                        raise FileNotFoundError(f"SAM 2.1 checkpoint missing: {ckpt} (run deploy/setup_part1_vace_colab.sh)")
+                    dev = "cuda" if torch.cuda.is_available() else "cpu"
+                    print(f"  [segment] SAM 2.1 tracking {cam} ({n_frames} frames on {dev})...")
+                    masks_c = run_sam2_video_segment(ep_dir / "frames" / cam, cam, cfg, ckpt, n_frames, device=dev)
+                    np.savez_compressed(out_npz, **{k: v.astype(np.uint8) for k, v in masks_c.items()})
+                else:
+                    print(f"  [segment] Heuristic masking {cam} ({n_frames} frames)...")
+                    masks_c = run_heuristic_video_segment(cam_frame_paths[cam], cam)
+                    np.savez_compressed(out_npz, **{k: v.astype(np.uint8) for k, v in masks_c.items()})
+
+                f0 = cv2.imread(str(cam_frame_paths[cam][0]))
+                m0 = {k: v[0] for k, v in masks_c.items()}
+                prev_cam = ep_dir / "masks" / f"preview_{cam}_f0.jpg"
+                save_mask_overlay(f0, m0, prev_cam, title=f"{cam} ({args.seg_backend})")
+                overlay_tiles.append(cv2.resize(cv2.imread(str(prev_cam)), (tile_w, tile_h)))
+
+            mosaic_ov = np.vstack([np.hstack([overlay_tiles[0], overlay_tiles[1]]), np.hstack([overlay_tiles[2], overlay_tiles[3]])])
+            cv2.imwrite(str(ep_dir / "masks" / "preview_4cam_masks_f0.jpg"), mosaic_ov)
+            print(f"  [segment] Saved 4-cam mask preview -> {ep_dir / 'masks' / 'preview_4cam_masks_f0.jpg'}")
+
+        # 3. AUGMENT
+        aug_dir = ep_dir / "augmented" / profile["name"]
+        if "augment" in stages:
+            aug_dir.mkdir(parents=True, exist_ok=True)
+            for cam in all_cams:
+                orig_frames = [cv2.imread(str(p)) for p in cam_frame_paths[cam]]
+                mask_npz = np.load(ep_dir / "masks" / cam / "masks.npz")
+                masks_c = {k: mask_npz[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
+                h, w = orig_frames[0].shape[:2]
+
+                if cam in args.views and args.bg_mode == "vace" and vace_pipe is not None:
+                    print(f"  [augment] WanVACE ({args.vace_model}) on {cam} (stride={args.vace_stride}, steps={args.vace_steps})...")
+                    bg_frames = run_vace_masked_bg(
+                        pipe=vace_pipe,
+                        frames_bgr=orig_frames,
+                        bg_masks=masks_c["bg_table"],
+                        prompt=profile["vace_prompt"],
+                        negative_prompt=profile["vace_negative"],
+                        chunk_frames=args.vace_chunk_frames,
+                        num_steps=args.vace_steps,
+                        stride=args.vace_stride,
+                        seed=42 + ep_id,
+                    )
+                else:
+                    tex = make_procedural_tabletop(profile["bg_style"], h, w, seed=100 + ep_id)
+                    bg_frames = [blend_pbr_tabletop(orig_frames[i], masks_c["bg_table"][i], tex) for i in range(n_frames)]
+
+                aug_frames = [
+                    hard_composite_fg(
+                        bg_frames[i],
+                        orig_frames[i],
+                        masks_c["robot"][i],
+                        masks_c["screwdriver"][i],
+                        masks_c["cup"][i],
+                        profile,
+                    )
+                    for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
+                ]
+                write_video_mp4(aug_frames, aug_dir / f"aug_{cam}.mp4", fps=fps)
+
+        # 4. VERIFY & PACK 2x2 MOSAIC
+        if "verify" in stages:
+            cam_orig: dict[str, list[np.ndarray]] = {}
+            cam_aug: dict[str, list[np.ndarray]] = {}
+            cam_qa: dict[str, Any] = {}
+            thr = cfg["qa_thresholds"]
+            all_pass = True
+
+            for cam in all_cams:
+                orig_frames = [cv2.imread(str(p)) for p in cam_frame_paths[cam]]
+                aug_mp4 = aug_dir / f"aug_{cam}.mp4"
+                aug_frames = read_episode_frames_cv2(aug_mp4, 0, n_frames)
+                mask_npz = np.load(ep_dir / "masks" / cam / "masks.npz")
+                masks_c = {k: mask_npz[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
+
+                metrics = evaluate_action_invariance(orig_frames, aug_frames, masks_c, sample_step=5)
+                passed = (
+                    metrics["fg_edge_iou"] >= thr["min_robot_obj_iou"]
+                    and metrics["median_edge_shift_px"] <= thr["max_edge_shift_px"]
+                    and metrics["flicker_ratio"] <= thr["max_flicker_ratio"]
+                )
+                metrics["pass"] = bool(passed)
+                all_pass = all_pass and passed
+                cam_qa[cam] = metrics
+                cam_orig[cam] = orig_frames
+                cam_aug[cam] = aug_frames
+                print(
+                    f"  [QA] {cam:16s} | edge_IoU={metrics['fg_edge_iou']:.4f} | "
+                    f"shift={metrics['median_edge_shift_px']:.2f}px | "
+                    f"dE={metrics['screwdriver_delta_e']:.1f} | "
+                    f"flicker={metrics['flicker_ratio']:.2f}x | {'PASS' if passed else 'CHECK'}"
+                )
+
+            # Stitch 640x480 2x2 mosaics + side-by-side comparison video
+            aug_mosaics: list[np.ndarray] = []
+            cmp_frames: list[np.ndarray] = []
+            for i in range(n_frames):
+                ot = [cv2.resize(cam_orig[c][i], (tile_w, tile_h)) for c in all_cams]
+                at = [cv2.resize(cam_aug[c][i], (tile_w, tile_h)) for c in all_cams]
+                om = np.vstack([np.hstack([ot[0], ot[1]]), np.hstack([ot[2], ot[3]])])
+                am = np.vstack([np.hstack([at[0], at[1]]), np.hstack([at[2], at[3]])])
+                aug_mosaics.append(am)
+                cmp_frames.append(np.hstack([om, am]))
+
+            mosaic_path = aug_dir / f"aug_ep_{ep_id:03d}_{profile['name']}_4cam_{n_frames}f_{int(fps)}fps.mp4"
+            cmp_path = aug_dir / f"compare_ep_{ep_id:03d}_{profile['name']}.mp4"
+            write_video_mp4(aug_mosaics, mosaic_path, fps=fps)
+            write_video_mp4(cmp_frames, cmp_path, fps=fps)
+            pname = profile["name"]
+            prev_f0_path = aug_dir / f"preview_ep_{ep_id:03d}_{pname}_f0.jpg"
+            cv2.imwrite(str(prev_f0_path), cmp_frames[0])
+
+            ep_report = {
+                "episode_id": ep_id,
+                "profile": pname,
+                "bg_mode": args.bg_mode,
+                "seg_backend": args.seg_backend,
+                "frames": n_frames,
+                "fps": fps,
+                "all_cams_pass": all_pass,
+                "cameras": cam_qa,
+                "mosaic_mp4": str(mosaic_path.relative_to(out_root)),
+                "compare_mp4": str(cmp_path.relative_to(out_root)),
+                "elapsed_sec": round(time.perf_counter() - t_ep, 2),
+            }
+            with open(aug_dir / "qa_report.json", "w", encoding="utf-8") as f:
+                json.dump(ep_report, f, indent=2)
+            qa_summary.append(ep_report)
+            print(f"  [verify] Saved mosaic -> {mosaic_path}")
+            print(f"  [verify] Saved preview -> {prev_f0_path}")
+
+    if qa_summary:
+        sum_path = out_root / "part1_qa_summary.json"
+        with open(sum_path, "w", encoding="utf-8") as f:
+            json.dump(qa_summary, f, indent=2)
+        print(f"\nSaved QA summary -> {sum_path}")
+
+
+if __name__ == "__main__":
+    main()
