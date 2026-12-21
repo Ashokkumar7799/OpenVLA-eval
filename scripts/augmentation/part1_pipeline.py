@@ -766,10 +766,14 @@ def run_vace_masked_bg(
 
         vid_pils: list[Image.Image] = []
         mask_pils: list[Image.Image] = []
+        # CRITICAL for WanVACE inpainting: fill editable mask==255 pixels with
+        # neutral mid-gray (128, 128, 128) so VACE synthesizes the new tabletop
+        # instead of copying back the original black table pixels.
         for idx in cur_idxs:
             rgb = cv2.cvtColor(cv2.resize(frames_bgr[idx], (work_w, work_h)), cv2.COLOR_BGR2RGB)
+            m_u8 = cv2.resize(bg_masks[idx].astype(np.uint8) * 255, (work_w, work_h), interpolation=cv2.INTER_NEAREST)
+            rgb[m_u8 > 127] = (128, 128, 128)
             vid_pils.append(Image.fromarray(rgb))
-            m_u8 = (cv2.resize(bg_masks[idx].astype(np.uint8) * 255, (work_w, work_h), interpolation=cv2.INTER_NEAREST))
             mask_pils.append(Image.fromarray(m_u8, mode="L"))
         for _ in range(pad_needed):
             vid_pils.append(vid_pils[-1])
@@ -874,8 +878,14 @@ def build_tabletop_only_bg_mask(
         diff = np.max(np.abs(img.astype(np.float32) - bg_med), axis=2)
         moving_fg = diff > 24.0
 
-        # 2. Bright white 3D-printed grippers + saturated blue/yellow objects
-        white_gripper = (ss < 45) & (vv > 195)
+        # 2. Bright white 3D-printed grippers (restrict overhead to arm band so table glare stays editable)
+        if cam_name == "cam_high":
+            arm_band = np.zeros((h, w), dtype=bool)
+            arm_band[int(0.10 * h) : int(0.70 * h), : int(0.24 * w)] = True
+            arm_band[int(0.10 * h) : int(0.70 * h), int(0.76 * w) :] = True
+            white_gripper = (ss < 45) & (vv > 195) & arm_band
+        else:
+            white_gripper = (ss < 45) & (vv > 195)
         yellow_tool = (hh >= 14) & (hh <= 46) & (ss >= 24) & (vv >= 100) & (r_ch > b_ch + 8)
         blue_cup = masks_c["cup"][i] | ((hh >= 86) & (hh <= 122) & (ss >= 65) & (vv >= 55))
 
@@ -883,8 +893,8 @@ def build_tabletop_only_bg_mask(
         edge_arms = np.zeros((h, w), dtype=bool)
         if cam_name == "cam_high":
             side = np.zeros((h, w), dtype=bool)
-            side[:, : int(0.18 * w)] = True
-            side[:, int(0.82 * w) :] = True
+            side[int(0.08 * h) : int(0.72 * h), : int(0.18 * w)] = True
+            side[int(0.08 * h) : int(0.72 * h), int(0.82 * w) :] = True
             edge_arms = side & ((vv < 48) | white_gripper)
 
         # 4. Keep frame-0 screwdriver if barely moved (diff against f0 is small)
@@ -1031,6 +1041,7 @@ def parse_args() -> argparse.Namespace:
                    help="Set 'none' to change ONLY the tabletop while keeping cup, screwdriver, and arms 100%% original")
     p.add_argument("--vace_model", choices=["1.3b", "14b", "wan22_fun_14b"], default="1.3b")
     p.add_argument("--vace_steps", type=int, default=20)
+    p.add_argument("--vace_guidance", type=float, default=6.0)
     p.add_argument("--vace_chunk_frames", type=int, default=49)
     p.add_argument("--vace_stride", type=int, default=5, help="Frame stride for VACE (5 -> 81 keyframes from 400 @ 50Hz)")
     p.add_argument("--seq_offload", action="store_true", help="Use sequential CPU offload for tightest VRAM")
@@ -1212,6 +1223,7 @@ def main() -> None:
                         negative_prompt=profile["vace_negative"],
                         chunk_frames=args.vace_chunk_frames,
                         num_steps=args.vace_steps,
+                        guidance_scale=args.vace_guidance,
                         stride=args.vace_stride,
                         seed=42 + ep_id,
                     )
