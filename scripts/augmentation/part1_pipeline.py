@@ -855,15 +855,15 @@ def build_tabletop_only_bg_mask(
 
     # Static frame-0 clean screwdriver mask (avoid any leaked mid-episode SAM 3 arm blobs)
     screw_f0 = masks_c["screwdriver"][0] if int(masks_c["screwdriver"][0].sum()) < int(0.015 * h * w) else np.zeros((h, w), dtype=bool)
-    k_close = np.ones((7, 7), np.uint8)
-    k_halo = np.ones((11, 11), np.uint8)
+    k_close = np.ones((5, 5), np.uint8)
+    k_halo = np.ones((5, 5), np.uint8)
 
     # Protect outer aluminum extrusion rails in fixed overhead view
     border_protect = np.zeros((h, w), dtype=bool)
     if cam_name == "cam_high":
-        border_protect[:, : int(0.055 * w)] = True
-        border_protect[:, int(0.945 * w) :] = True
-        border_protect[: int(0.04 * h), :] = True
+        border_protect[:, : int(0.025 * w)] = True
+        border_protect[:, int(0.975 * w) :] = True
+        border_protect[: int(0.03 * h), :] = True
 
     bg_table = np.zeros((n, h, w), dtype=bool)
     for i in range(n):
@@ -876,16 +876,23 @@ def build_tabletop_only_bg_mask(
 
         # 1. Moving objects & arms relative to temporal median tabletop
         diff = np.max(np.abs(img.astype(np.float32) - bg_med), axis=2)
-        moving_fg = diff > 24.0
+        moving_fg = diff > 28.0
 
-        # 2. Bright white 3D-printed grippers (restrict overhead to arm band so table glare stays editable)
+        # Ignore dark cast shadow zone around the cup so VACE doesn't turn it into a black pad
+        cup_shadow_zone = cv2.dilate(masks_c["cup"][i].astype(np.uint8), np.ones((55, 55), np.uint8), iterations=1) > 0
+        cup_shadow_only = cup_shadow_zone & (~masks_c["cup"][i]) & (vv < 130) & (ss < 65)
+        moving_fg &= ~cup_shadow_only
+
+        # 2. Bright white 3D-printed grippers + dark rubber tips (restrict overhead to arm bands)
         if cam_name == "cam_high":
             arm_band = np.zeros((h, w), dtype=bool)
-            arm_band[int(0.10 * h) : int(0.70 * h), : int(0.24 * w)] = True
-            arm_band[int(0.10 * h) : int(0.70 * h), int(0.76 * w) :] = True
-            white_gripper = (ss < 45) & (vv > 195) & arm_band
+            arm_band[int(0.18 * h) : int(0.58 * h), : int(0.22 * w)] = True
+            arm_band[int(0.18 * h) : int(0.58 * h), int(0.78 * w) :] = True
+            white_gripper = ((ss < 45) & (vv > 190)) & arm_band
+            dark_gripper = ((ss < 50) & (vv < 120) & (diff > 10.0)) & arm_band
         else:
             white_gripper = (ss < 45) & (vv > 195)
+            dark_gripper = np.zeros((h, w), dtype=bool)
         yellow_tool = (hh >= 14) & (hh <= 46) & (ss >= 24) & (vv >= 100) & (r_ch > b_ch + 8)
         blue_cup = masks_c["cup"][i] | ((hh >= 86) & (hh <= 122) & (ss >= 65) & (vv >= 55))
 
@@ -893,9 +900,9 @@ def build_tabletop_only_bg_mask(
         edge_arms = np.zeros((h, w), dtype=bool)
         if cam_name == "cam_high":
             side = np.zeros((h, w), dtype=bool)
-            side[int(0.08 * h) : int(0.72 * h), : int(0.18 * w)] = True
-            side[int(0.08 * h) : int(0.72 * h), int(0.82 * w) :] = True
-            edge_arms = side & ((vv < 48) | white_gripper)
+            side[int(0.14 * h) : int(0.65 * h), : int(0.16 * w)] = True
+            side[int(0.14 * h) : int(0.65 * h), int(0.84 * w) :] = True
+            edge_arms = side & ((vv < 65) | white_gripper | dark_gripper)
 
         # 4. Keep frame-0 screwdriver if barely moved (diff against f0 is small)
         if np.any(screw_f0):
@@ -904,7 +911,7 @@ def build_tabletop_only_bg_mask(
         else:
             static_screw = np.zeros((h, w), dtype=bool)
 
-        protect = moving_fg | masks_c["robot"][i] | blue_cup | yellow_tool | static_screw | edge_arms | border_protect
+        protect = moving_fg | masks_c["robot"][i] | blue_cup | yellow_tool | static_screw | white_gripper | dark_gripper | edge_arms | border_protect
         # Clean isolated speckle noise, then add protective halo so diffusion never bleeds onto robot/tools
         protect_u8 = cv2.morphologyEx(protect.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         protect_u8 = cv2.morphologyEx(protect_u8, cv2.MORPH_CLOSE, k_close)

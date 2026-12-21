@@ -58,8 +58,8 @@
       "name": "wood_red",
       "desc": "Oak Wood Grain Tabletop + Red Screwdriver + Red Cup (Primary OOD Target)",
       "bg_style": "wood",
-      "vace_prompt": "warm golden oak wood planks workbench tabletop with clear visible natural wood grain texture, bright overhead robotics lab lighting, crisp soft contact shadows, fixed top-down camera, photorealistic, static wooden desk surface",
-      "vace_negative": "robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
+      "vace_prompt": "continuous seamless warm golden oak wood grain tabletop surface covering edge to edge, natural matte wood grain, no border, no wooden frame, no bevel, no mat, no coaster, no pad, soft overhead lab lighting, fixed top-down camera, photorealistic",
+      "vace_negative": "wooden frame, border, bevel, black pad, coaster, mat, tablet, robot moving, blurry, distorted edges, neon colors, oversaturated, flickering, text, watermark, cartoon",
       "screwdriver_lab": {"a_target": 58.0, "b_target": 42.0, "l_scale": 0.78, "strength": 1.0},
       "cup_lab": {"a_target": 52.0, "b_target": 36.0, "l_scale": 0.85, "strength": 1.0},
       "lighting": {"gamma": 1.03, "temp_shift": 6.0}
