@@ -413,6 +413,7 @@ def run_sam3_video_segment(
     cam_name: str,
     cfg: dict[str, Any],
     device: str = "cuda",
+    target_groups: tuple[str, ...] = ("cup", "screwdriver"),
 ) -> dict[str, np.ndarray]:
     """Runs Meta SAM 3 text-prompted concept segmentation & tracking across all frames."""
     import torch
@@ -434,7 +435,7 @@ def run_sam3_video_segment(
         "cup": np.zeros((num_frames, h, w), dtype=bool),
     }
 
-    for group_name in ("cup", "screwdriver", "robot"):
+    for group_name in target_groups:
         prompts = concept_prompts.get(group_name, [])
         for text_prompt in prompts:
             t0 = time.perf_counter()
@@ -863,12 +864,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output_dir", type=str, default=resolve_default_augmented_dir())
     p.add_argument("--episodes", type=int, nargs="+", default=[0])
     p.add_argument("--profile", type=str, default="wood_red", help="Profile name from config or 'rotate' across all 5")
-    p.add_argument("--views", type=str, nargs="+", default=DEFAULT_CAMS, help="Subset of cameras to run VACE/aug on")
+    p.add_argument("--views", type=str, nargs="+", default=DEFAULT_CAMS, help="Subset of cameras to segment/augment/verify (e.g. --views cam_high)")
     p.add_argument("--stage", type=str, nargs="+", default=["all"], choices=["extract", "segment", "augment", "verify", "all"])
     p.add_argument("--seg_backend", choices=["sam3", "sam2", "heuristic"], default="sam3")
+    p.add_argument("--target_groups", type=str, nargs="+", default=None, choices=["cup", "screwdriver", "robot"],
+                   help="SAM 3 object groups to track (defaults to 'cup screwdriver' for keep_orig, all 3 otherwise)")
     p.add_argument("--sam3_model", type=str, default=None, help="Override SAM 3 HF model ID (default: facebook/sam3)")
     p.add_argument("--sam2_ckpt", type=str, default="/content/checkpoints/sam2.1_hiera_small.pt")
-    p.add_argument("--bg_mode", choices=["pbr_fast", "vace"], default="pbr_fast")
+    p.add_argument("--bg_mode", choices=["keep_orig", "pbr_fast", "vace"], default="keep_orig")
     p.add_argument("--vace_model", choices=["1.3b", "14b", "wan22_fun_14b"], default="1.3b")
     p.add_argument("--vace_steps", type=int, default=20)
     p.add_argument("--vace_chunk_frames", type=int, default=49)
@@ -891,6 +894,13 @@ def main() -> None:
     profiles_by_name = {p["name"]: p for p in cfg["profiles"]}
     all_profiles = cfg["profiles"]
 
+    active_cams = [c for c in all_cams if c in args.views]
+    if not active_cams:
+        raise ValueError(f"--views {args.views} did not match any known camera in {all_cams}")
+    target_groups = tuple(args.target_groups) if args.target_groups else (
+        ("cup", "screwdriver") if args.bg_mode == "keep_orig" else ("cup", "screwdriver", "robot")
+    )
+
     stages = {"extract", "segment", "augment", "verify"} if "all" in args.stage else set(args.stage)
     out_root = Path(args.output_dir) / "part1_vace"
     out_root.mkdir(parents=True, exist_ok=True)
@@ -907,11 +917,11 @@ def main() -> None:
         profile = all_profiles[idx_ep % len(all_profiles)] if args.profile == "rotate" else profiles_by_name[args.profile]
         ep_dir = out_root / f"ep_{ep_id:03d}"
         start_frame = ep_id * ep_len
-        print(f"\n=== Episode {ep_id:03d} | Profile: {profile['name']} | Mode: {args.bg_mode} | Frames: {n_frames} ===")
+        print(f"\n=== Episode {ep_id:03d} | Profile: {profile['name']} | Mode: {args.bg_mode} | Views: {active_cams} | Targets: {list(target_groups)} | Frames: {n_frames} ===")
 
         # 1. EXTRACT
         cam_frame_paths: dict[str, list[Path]] = {}
-        for cam in all_cams:
+        for cam in active_cams:
             fdir = ep_dir / "frames" / cam
             if "extract" in stages:
                 vp = Path(args.dataset_dir) / "videos" / f"observation.images.{cam}" / "chunk-000" / "file-000.mp4"
@@ -930,7 +940,7 @@ def main() -> None:
             overlay_tiles_mid: list[np.ndarray] = []
             mid_idx = n_frames // 2
             sam3_bundle = None
-            for cam in all_cams:
+            for cam in active_cams:
                 mdir = ep_dir / "masks" / cam
                 mdir.mkdir(parents=True, exist_ok=True)
                 out_npz = mdir / "masks.npz"
@@ -946,8 +956,10 @@ def main() -> None:
                         sam3_id = args.sam3_model or cfg["sam3"]["model_id"]
                         sam3_bundle = load_sam3_video_model(sam3_id, device=dev)
                     s_model, s_proc, s_dtype = sam3_bundle
-                    print(f"  [segment] SAM 3 tracking {cam} ({n_frames} frames on {dev})...")
-                    masks_c = run_sam3_video_segment(s_model, s_proc, s_dtype, cam_frame_paths[cam], cam, cfg, device=dev)
+                    print(f"  [segment] SAM 3 tracking {cam} ({n_frames} frames on {dev}, targets={list(target_groups)})...")
+                    masks_c = run_sam3_video_segment(
+                        s_model, s_proc, s_dtype, cam_frame_paths[cam], cam, cfg, device=dev, target_groups=target_groups
+                    )
                     np.savez_compressed(out_npz, **{k: v.astype(np.uint8) for k, v in masks_c.items()})
                 elif args.seg_backend == "sam2":
                     import torch
@@ -984,23 +996,32 @@ def main() -> None:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-            mosaic_ov0 = np.vstack([np.hstack([overlay_tiles_f0[0], overlay_tiles_f0[1]]), np.hstack([overlay_tiles_f0[2], overlay_tiles_f0[3]])])
-            cv2.imwrite(str(ep_dir / "masks" / "preview_4cam_masks_f0.jpg"), mosaic_ov0)
-            mosaic_ovm = np.vstack([np.hstack([overlay_tiles_mid[0], overlay_tiles_mid[1]]), np.hstack([overlay_tiles_mid[2], overlay_tiles_mid[3]])])
-            cv2.imwrite(str(ep_dir / "masks" / f"preview_4cam_masks_f{mid_idx}.jpg"), mosaic_ovm)
-            print(f"  [segment] Saved mask previews -> preview_4cam_masks_f0.jpg & preview_4cam_masks_f{mid_idx}.jpg")
+            if len(active_cams) == 4:
+                mosaic_ov0 = np.vstack([np.hstack([overlay_tiles_f0[0], overlay_tiles_f0[1]]), np.hstack([overlay_tiles_f0[2], overlay_tiles_f0[3]])])
+                cv2.imwrite(str(ep_dir / "masks" / "preview_4cam_masks_f0.jpg"), mosaic_ov0)
+                mosaic_ovm = np.vstack([np.hstack([overlay_tiles_mid[0], overlay_tiles_mid[1]]), np.hstack([overlay_tiles_mid[2], overlay_tiles_mid[3]])])
+                cv2.imwrite(str(ep_dir / "masks" / f"preview_4cam_masks_f{mid_idx}.jpg"), mosaic_ovm)
+                print(f"  [segment] Saved 4-cam mask previews -> preview_4cam_masks_f0.jpg & preview_4cam_masks_f{mid_idx}.jpg")
+            else:
+                print(f"  [segment] Saved mask previews for {active_cams} in {ep_dir / 'masks'}")
 
         # 3. AUGMENT
         aug_dir = ep_dir / "augmented" / profile["name"]
         if "augment" in stages:
             aug_dir.mkdir(parents=True, exist_ok=True)
-            for cam in all_cams:
+            for cam in active_cams:
                 orig_frames = [cv2.imread(str(p)) for p in cam_frame_paths[cam]]
                 mask_npz = np.load(ep_dir / "masks" / cam / "masks.npz")
                 masks_c = {k: mask_npz[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
                 h, w = orig_frames[0].shape[:2]
 
-                if cam in args.views and args.bg_mode == "vace" and vace_pipe is not None:
+                if args.bg_mode == "keep_orig":
+                    aug_frames = []
+                    for i in tqdm(range(n_frames), desc=f"  [recolor {cam}]", leave=False):
+                        f_out = recolor_lab_masked(orig_frames[i], masks_c["screwdriver"][i], profile.get("screwdriver_lab", {}))
+                        f_out = recolor_lab_masked(f_out, masks_c["cup"][i], profile.get("cup_lab", {}))
+                        aug_frames.append(f_out)
+                elif args.bg_mode == "vace" and vace_pipe is not None:
                     print(f"  [augment] WanVACE ({args.vace_model}) on {cam} (stride={args.vace_stride}, steps={args.vace_steps})...")
                     bg_frames = run_vace_masked_bg(
                         pipe=vace_pipe,
@@ -1013,24 +1034,24 @@ def main() -> None:
                         stride=args.vace_stride,
                         seed=42 + ep_id,
                     )
+                    aug_frames = [
+                        hard_composite_fg(
+                            bg_frames[i], orig_frames[i], masks_c["robot"][i], masks_c["screwdriver"][i], masks_c["cup"][i], profile
+                        )
+                        for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
+                    ]
                 else:
                     tex = make_procedural_tabletop(profile["bg_style"], h, w, seed=100 + ep_id)
                     bg_frames = [blend_pbr_tabletop(orig_frames[i], masks_c["bg_table"][i], tex) for i in range(n_frames)]
-
-                aug_frames = [
-                    hard_composite_fg(
-                        bg_frames[i],
-                        orig_frames[i],
-                        masks_c["robot"][i],
-                        masks_c["screwdriver"][i],
-                        masks_c["cup"][i],
-                        profile,
-                    )
-                    for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
-                ]
+                    aug_frames = [
+                        hard_composite_fg(
+                            bg_frames[i], orig_frames[i], masks_c["robot"][i], masks_c["screwdriver"][i], masks_c["cup"][i], profile
+                        )
+                        for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
+                    ]
                 write_video_mp4(aug_frames, aug_dir / f"aug_{cam}.mp4", fps=fps)
 
-        # 4. VERIFY & PACK 2x2 MOSAIC
+        # 4. VERIFY & PACK
         if "verify" in stages:
             cam_orig: dict[str, list[np.ndarray]] = {}
             cam_aug: dict[str, list[np.ndarray]] = {}
@@ -1038,7 +1059,7 @@ def main() -> None:
             thr = cfg["qa_thresholds"]
             all_pass = True
 
-            for cam in all_cams:
+            for cam in active_cams:
                 orig_frames = [cv2.imread(str(p)) for p in cam_frame_paths[cam]]
                 aug_mp4 = aug_dir / f"aug_{cam}.mp4"
                 aug_frames = read_episode_frames_cv2(aug_mp4, 0, n_frames)
@@ -1063,42 +1084,52 @@ def main() -> None:
                     f"flicker={metrics['flicker_ratio']:.2f}x | {'PASS' if passed else 'CHECK'}"
                 )
 
-            # Stitch 640x480 2x2 mosaics + side-by-side comparison video
-            aug_mosaics: list[np.ndarray] = []
-            cmp_frames: list[np.ndarray] = []
-            for i in range(n_frames):
-                ot = [cv2.resize(cam_orig[c][i], (tile_w, tile_h)) for c in all_cams]
-                at = [cv2.resize(cam_aug[c][i], (tile_w, tile_h)) for c in all_cams]
-                om = np.vstack([np.hstack([ot[0], ot[1]]), np.hstack([ot[2], ot[3]])])
-                am = np.vstack([np.hstack([at[0], at[1]]), np.hstack([at[2], at[3]])])
-                aug_mosaics.append(am)
-                cmp_frames.append(np.hstack([om, am]))
-
-            mosaic_path = aug_dir / f"aug_ep_{ep_id:03d}_{profile['name']}_4cam_{n_frames}f_{int(fps)}fps.mp4"
-            cmp_path = aug_dir / f"compare_ep_{ep_id:03d}_{profile['name']}.mp4"
-            write_video_mp4(aug_mosaics, mosaic_path, fps=fps)
-            write_video_mp4(cmp_frames, cmp_path, fps=fps)
             pname = profile["name"]
-            prev_f0_path = aug_dir / f"preview_ep_{ep_id:03d}_{pname}_f0.jpg"
-            cv2.imwrite(str(prev_f0_path), cmp_frames[0])
+            mosaic_path = None
+            if len(active_cams) == 4:
+                aug_mosaics: list[np.ndarray] = []
+                cmp_frames: list[np.ndarray] = []
+                for i in range(n_frames):
+                    ot = [cv2.resize(cam_orig[c][i], (tile_w, tile_h)) for c in all_cams]
+                    at = [cv2.resize(cam_aug[c][i], (tile_w, tile_h)) for c in all_cams]
+                    om = np.vstack([np.hstack([ot[0], ot[1]]), np.hstack([ot[2], ot[3]])])
+                    am = np.vstack([np.hstack([at[0], at[1]]), np.hstack([at[2], at[3]])])
+                    aug_mosaics.append(am)
+                    cmp_frames.append(np.hstack([om, am]))
+
+                mosaic_path = aug_dir / f"aug_ep_{ep_id:03d}_{pname}_4cam_{n_frames}f_{int(fps)}fps.mp4"
+                cmp_path = aug_dir / f"compare_ep_{ep_id:03d}_{pname}.mp4"
+                write_video_mp4(aug_mosaics, mosaic_path, fps=fps)
+                write_video_mp4(cmp_frames, cmp_path, fps=fps)
+                prev_f0_path = aug_dir / f"preview_ep_{ep_id:03d}_{pname}_f0.jpg"
+                cv2.imwrite(str(prev_f0_path), cmp_frames[0])
+                print(f"  [verify] Saved mosaic -> {mosaic_path}")
+            else:
+                cam0 = active_cams[0]
+                cmp_frames = [np.hstack([cam_orig[cam0][i], cam_aug[cam0][i]]) for i in range(n_frames)]
+                cmp_path = aug_dir / f"compare_ep_{ep_id:03d}_{pname}_{cam0}.mp4"
+                write_video_mp4(cmp_frames, cmp_path, fps=fps)
+                prev_f0_path = aug_dir / f"preview_ep_{ep_id:03d}_{pname}_{cam0}_f0.jpg"
+                cv2.imwrite(str(prev_f0_path), cmp_frames[0])
 
             ep_report = {
                 "episode_id": ep_id,
                 "profile": pname,
                 "bg_mode": args.bg_mode,
+                "views": active_cams,
                 "seg_backend": args.seg_backend,
                 "frames": n_frames,
                 "fps": fps,
                 "all_cams_pass": all_pass,
                 "cameras": cam_qa,
-                "mosaic_mp4": str(mosaic_path.relative_to(out_root)),
+                "mosaic_mp4": str(mosaic_path.relative_to(out_root)) if mosaic_path else None,
                 "compare_mp4": str(cmp_path.relative_to(out_root)),
                 "elapsed_sec": round(time.perf_counter() - t_ep, 2),
             }
             with open(aug_dir / "qa_report.json", "w", encoding="utf-8") as f:
                 json.dump(ep_report, f, indent=2)
             qa_summary.append(ep_report)
-            print(f"  [verify] Saved mosaic -> {mosaic_path}")
+            print(f"  [verify] Saved compare video -> {cmp_path}")
             print(f"  [verify] Saved preview -> {prev_f0_path}")
 
     if qa_summary:

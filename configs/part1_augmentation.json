@@ -19,7 +19,7 @@
     "concept_prompts": {
       "cup": ["blue cup"],
       "screwdriver": ["screwdriver"],
-      "robot": ["robotic arm", "robot gripper"]
+      "robot": ["robotic arm"]
     }
   },
   "sam2": {
