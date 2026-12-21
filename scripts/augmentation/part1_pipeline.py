@@ -349,6 +349,143 @@ def run_sam2_video_segment(
     return masks_out
 
 
+def load_sam3_video_model(model_id: str, device: str = "cuda"):
+    """Loads Meta SAM 3 Video model + processor from Hugging Face (requires gated HF_TOKEN)."""
+    import torch
+    from transformers import Sam3VideoModel, Sam3VideoProcessor
+
+    use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    token = os.environ.get("HF_TOKEN") or None
+    try:
+        print(f"  [SAM3] Loading {model_id} ({dtype}) on {device}...")
+        model = Sam3VideoModel.from_pretrained(model_id, dtype=dtype, token=token).to(device)
+        processor = Sam3VideoProcessor.from_pretrained(model_id, token=token)
+        model.eval()
+        return model, processor, dtype
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load gated model '{model_id}'.\n"
+            "  1. Request/accept license at https://huggingface.co/facebook/sam3\n"
+            "  2. Set HF_TOKEN in Colab (os.environ['HF_TOKEN']='hf_...' or huggingface_hub.login())\n"
+            f"Original error: {exc}"
+        ) from exc
+
+
+def _union_sam3_masks(raw_masks: Any, target_h: int, target_w: int) -> np.ndarray | None:
+    """Converts SAM 3 postprocessed mask output into a single (H, W) bool mask."""
+    if raw_masks is None:
+        return None
+    import torch
+
+    if isinstance(raw_masks, torch.Tensor):
+        arr = raw_masks.detach().float().cpu().numpy()
+    elif isinstance(raw_masks, (list, tuple)):
+        if len(raw_masks) == 0:
+            return None
+        parts = []
+        for item in raw_masks:
+            if isinstance(item, torch.Tensor):
+                parts.append(item.detach().float().cpu().numpy())
+            else:
+                parts.append(np.asarray(item, dtype=np.float32))
+        arr = np.stack(parts, axis=0)
+    else:
+        arr = np.asarray(raw_masks, dtype=np.float32)
+
+    if arr.size == 0:
+        return None
+    if arr.ndim == 4:
+        arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+    elif arr.ndim == 2:
+        arr = arr[None, :, :]
+    union = (arr > 0.5).any(axis=0)
+    if union.shape != (target_h, target_w):
+        union = cv2.resize(union.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST) > 0
+    return union.astype(bool)
+
+
+def run_sam3_video_segment(
+    model: Any,
+    processor: Any,
+    dtype: Any,
+    frame_paths: list[Path],
+    cam_name: str,
+    cfg: dict[str, Any],
+    device: str = "cuda",
+) -> dict[str, np.ndarray]:
+    """Runs Meta SAM 3 text-prompted concept segmentation & tracking across all frames."""
+    import torch
+
+    frames_bgr = [cv2.imread(str(p)) for p in frame_paths]
+    num_frames = len(frames_bgr)
+    h, w = frames_bgr[0].shape[:2]
+
+    rotate_cw90 = cam_name in set(cfg.get("sam3", {}).get("rotate_cw90_cams", []))
+    if rotate_cw90:
+        video_rgb = [cv2.cvtColor(cv2.rotate(im, cv2.ROTATE_90_CLOCKWISE), cv2.COLOR_BGR2RGB) for im in frames_bgr]
+    else:
+        video_rgb = [cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in frames_bgr]
+
+    concept_prompts: dict[str, list[str]] = cfg["sam3"]["concept_prompts"]
+    masks_out = {
+        "robot": np.zeros((num_frames, h, w), dtype=bool),
+        "screwdriver": np.zeros((num_frames, h, w), dtype=bool),
+        "cup": np.zeros((num_frames, h, w), dtype=bool),
+    }
+
+    for group_name in ("cup", "screwdriver", "robot"):
+        prompts = concept_prompts.get(group_name, [])
+        for text_prompt in prompts:
+            t0 = time.perf_counter()
+            print(f"    [SAM3] {cam_name} | concept='{text_prompt}' -> {group_name} ({num_frames} frames)")
+            with torch.inference_mode():
+                session = processor.init_video_session(
+                    video=video_rgb,
+                    inference_device=device,
+                    processing_device="cpu",
+                    video_storage_device="cpu",
+                    dtype=dtype,
+                )
+                session = processor.add_text_prompt(inference_session=session, text=text_prompt)
+                hits = 0
+                for model_outputs in model.propagate_in_video_iterator(
+                    inference_session=session,
+                    max_frame_num_to_track=num_frames,
+                ):
+                    f_idx = int(model_outputs.frame_idx)
+                    if f_idx >= num_frames:
+                        continue
+                    processed = processor.postprocess_outputs(session, model_outputs)
+                    raw_m = processed.get("masks") if isinstance(processed, dict) else getattr(processed, "masks", None)
+                    uh, uw = (w, h) if rotate_cw90 else (h, w)
+                    m_bool = _union_sam3_masks(raw_m, uh, uw)
+                    if m_bool is not None:
+                        if rotate_cw90:
+                            m_bool = cv2.rotate(m_bool.astype(np.uint8), cv2.ROTATE_90_COUNTERCLOCKWISE) > 0
+                        if np.any(m_bool):
+                            masks_out[group_name][f_idx] |= m_bool
+                            hits += 1
+            print(f"      -> detected on {hits}/{num_frames} frames in {time.perf_counter() - t0:.1f}s")
+            del session
+            gc.collect()
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+    # Enforce strict disjoint precedence: screwdriver > cup > robot (tiny tool pixels win)
+    masks_out["cup"] &= ~masks_out["screwdriver"]
+    masks_out["robot"] &= ~(masks_out["screwdriver"] | masks_out["cup"])
+
+    bg = np.zeros((num_frames, h, w), dtype=bool)
+    kernel = np.ones((11, 11), np.uint8)
+    for f_idx in range(num_frames):
+        fg = masks_out["robot"][f_idx] | masks_out["screwdriver"][f_idx] | masks_out["cup"][f_idx]
+        fg_halo = cv2.dilate(fg.astype(np.uint8), kernel, iterations=1).astype(bool)
+        bg[f_idx] = ~fg_halo
+    masks_out["bg_table"] = bg
+    return masks_out
+
+
 def run_heuristic_video_segment(frame_paths: list[Path], cam_name: str) -> dict[str, np.ndarray]:
     frame0 = cv2.imread(str(frame_paths[0]))
     h, w = frame0.shape[:2]
@@ -728,7 +865,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--profile", type=str, default="wood_red", help="Profile name from config or 'rotate' across all 5")
     p.add_argument("--views", type=str, nargs="+", default=DEFAULT_CAMS, help="Subset of cameras to run VACE/aug on")
     p.add_argument("--stage", type=str, nargs="+", default=["all"], choices=["extract", "segment", "augment", "verify", "all"])
-    p.add_argument("--seg_backend", choices=["sam2", "heuristic"], default="sam2")
+    p.add_argument("--seg_backend", choices=["sam3", "sam2", "heuristic"], default="sam3")
+    p.add_argument("--sam3_model", type=str, default=None, help="Override SAM 3 HF model ID (default: facebook/sam3)")
     p.add_argument("--sam2_ckpt", type=str, default="/content/checkpoints/sam2.1_hiera_small.pt")
     p.add_argument("--bg_mode", choices=["pbr_fast", "vace"], default="pbr_fast")
     p.add_argument("--vace_model", choices=["1.3b", "14b", "wan22_fun_14b"], default="1.3b")
@@ -788,7 +926,10 @@ def main() -> None:
 
         # 2. SEGMENT
         if "segment" in stages:
-            overlay_tiles: list[np.ndarray] = []
+            overlay_tiles_f0: list[np.ndarray] = []
+            overlay_tiles_mid: list[np.ndarray] = []
+            mid_idx = n_frames // 2
+            sam3_bundle = None
             for cam in all_cams:
                 mdir = ep_dir / "masks" / cam
                 mdir.mkdir(parents=True, exist_ok=True)
@@ -797,6 +938,17 @@ def main() -> None:
                     data = np.load(out_npz)
                     masks_c = {k: data[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
                     print(f"  [segment] Reusing cached masks: {out_npz}")
+                elif args.seg_backend == "sam3":
+                    import torch
+
+                    dev = "cuda" if torch.cuda.is_available() else "cpu"
+                    if sam3_bundle is None:
+                        sam3_id = args.sam3_model or cfg["sam3"]["model_id"]
+                        sam3_bundle = load_sam3_video_model(sam3_id, device=dev)
+                    s_model, s_proc, s_dtype = sam3_bundle
+                    print(f"  [segment] SAM 3 tracking {cam} ({n_frames} frames on {dev})...")
+                    masks_c = run_sam3_video_segment(s_model, s_proc, s_dtype, cam_frame_paths[cam], cam, cfg, device=dev)
+                    np.savez_compressed(out_npz, **{k: v.astype(np.uint8) for k, v in masks_c.items()})
                 elif args.seg_backend == "sam2":
                     import torch
 
@@ -815,12 +967,28 @@ def main() -> None:
                 f0 = cv2.imread(str(cam_frame_paths[cam][0]))
                 m0 = {k: v[0] for k, v in masks_c.items()}
                 prev_cam = ep_dir / "masks" / f"preview_{cam}_f0.jpg"
-                save_mask_overlay(f0, m0, prev_cam, title=f"{cam} ({args.seg_backend})")
-                overlay_tiles.append(cv2.resize(cv2.imread(str(prev_cam)), (tile_w, tile_h)))
+                save_mask_overlay(f0, m0, prev_cam, title=f"{cam} f0 ({args.seg_backend})")
+                overlay_tiles_f0.append(cv2.resize(cv2.imread(str(prev_cam)), (tile_w, tile_h)))
 
-            mosaic_ov = np.vstack([np.hstack([overlay_tiles[0], overlay_tiles[1]]), np.hstack([overlay_tiles[2], overlay_tiles[3]])])
-            cv2.imwrite(str(ep_dir / "masks" / "preview_4cam_masks_f0.jpg"), mosaic_ov)
-            print(f"  [segment] Saved 4-cam mask preview -> {ep_dir / 'masks' / 'preview_4cam_masks_f0.jpg'}")
+                fmid = cv2.imread(str(cam_frame_paths[cam][mid_idx]))
+                mmid = {k: v[mid_idx] for k, v in masks_c.items()}
+                prev_mid = ep_dir / "masks" / f"preview_{cam}_f{mid_idx}.jpg"
+                save_mask_overlay(fmid, mmid, prev_mid, title=f"{cam} f{mid_idx} ({args.seg_backend})")
+                overlay_tiles_mid.append(cv2.resize(cv2.imread(str(prev_mid)), (tile_w, tile_h)))
+
+            if sam3_bundle is not None:
+                import torch
+
+                del sam3_bundle
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            mosaic_ov0 = np.vstack([np.hstack([overlay_tiles_f0[0], overlay_tiles_f0[1]]), np.hstack([overlay_tiles_f0[2], overlay_tiles_f0[3]])])
+            cv2.imwrite(str(ep_dir / "masks" / "preview_4cam_masks_f0.jpg"), mosaic_ov0)
+            mosaic_ovm = np.vstack([np.hstack([overlay_tiles_mid[0], overlay_tiles_mid[1]]), np.hstack([overlay_tiles_mid[2], overlay_tiles_mid[3]])])
+            cv2.imwrite(str(ep_dir / "masks" / f"preview_4cam_masks_f{mid_idx}.jpg"), mosaic_ovm)
+            print(f"  [segment] Saved mask previews -> preview_4cam_masks_f0.jpg & preview_4cam_masks_f{mid_idx}.jpg")
 
         # 3. AUGMENT
         aug_dir = ep_dir / "augmented" / profile["name"]

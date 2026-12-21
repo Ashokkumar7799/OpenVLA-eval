@@ -13,6 +13,15 @@
     "14b": "Wan-AI/Wan2.1-VACE-14B-diffusers",
     "wan22_fun_14b": "Pyros13/Wan2.2-VACE-Fun-A14B-Diffusers"
   },
+  "sam3": {
+    "model_id": "facebook/sam3",
+    "rotate_cw90_cams": [],
+    "concept_prompts": {
+      "cup": ["blue cup"],
+      "screwdriver": ["screwdriver"],
+      "robot": ["robotic arm", "robot gripper"]
+    }
+  },
   "sam2": {
     "checkpoint_name": "sam2.1_hiera_small.pt",
     "model_cfg": "configs/sam2.1/sam2.1_hiera_s.yaml",
