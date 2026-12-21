@@ -787,7 +787,7 @@ def run_vace_masked_bg(
             "num_frames": len(vid_pils),
             "num_inference_steps": num_steps,
             "guidance_scale": guidance_scale,
-            "generator": torch.Generator(device="cuda").manual_seed(seed + pos),
+            "generator": torch.Generator(device="cpu").manual_seed(seed + pos),
         }
         if ref_pil is not None:
             kwargs["reference_images"] = [ref_pil]
@@ -828,27 +828,116 @@ def run_vace_masked_bg(
     return full_bg
 
 
+def build_tabletop_only_bg_mask(
+    orig_frames: list[np.ndarray],
+    masks_c: dict[str, np.ndarray],
+    cam_name: str = "cam_high",
+) -> np.ndarray:
+    """
+    Builds a strict editable matte-tabletop-only mask (`True` = editable tabletop, `False` = keep original).
+    Combines:
+      1. Temporal-median background differencing (catches BOTH moving robot arms + moved screwdriver!)
+      2. Cached SAM 3 cup & robot masks
+      3. Frame-0 screwdriver + yellow/cream handle + bright white gripper protection
+      4. Uniform dark/neutral tabletop consistency so outer frame rails stay untouched.
+    """
+    n = len(orig_frames)
+    h, w = orig_frames[0].shape[:2]
+
+    # Sample up to 25 evenly spaced frames for clean median background reference
+    idxs = np.linspace(0, n - 1, min(25, n), dtype=int)
+    stack = np.stack([orig_frames[int(i)] for i in idxs], axis=0)
+    bg_med = np.median(stack, axis=0).astype(np.float32)
+
+    # Static frame-0 clean screwdriver mask (avoid any leaked mid-episode SAM 3 arm blobs)
+    screw_f0 = masks_c["screwdriver"][0] if int(masks_c["screwdriver"][0].sum()) < int(0.015 * h * w) else np.zeros((h, w), dtype=bool)
+    k_close = np.ones((7, 7), np.uint8)
+    k_halo = np.ones((11, 11), np.uint8)
+
+    # Protect outer aluminum extrusion rails in fixed overhead view
+    border_protect = np.zeros((h, w), dtype=bool)
+    if cam_name == "cam_high":
+        border_protect[:, : int(0.055 * w)] = True
+        border_protect[:, int(0.945 * w) :] = True
+        border_protect[: int(0.04 * h), :] = True
+
+    bg_table = np.zeros((n, h, w), dtype=bool)
+    for i in range(n):
+        img = orig_frames[i]
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        b_ch = img[:, :, 0].astype(np.int16)
+        g_ch = img[:, :, 1].astype(np.int16)
+        r_ch = img[:, :, 2].astype(np.int16)
+
+        # 1. Moving objects & arms relative to temporal median tabletop
+        diff = np.max(np.abs(img.astype(np.float32) - bg_med), axis=2)
+        moving_fg = diff > 24.0
+
+        # 2. Bright white 3D-printed grippers + saturated blue/yellow objects
+        white_gripper = (ss < 45) & (vv > 195)
+        yellow_tool = (hh >= 14) & (hh <= 46) & (ss >= 24) & (vv >= 100) & (r_ch > b_ch + 8)
+        blue_cup = masks_c["cup"][i] | ((hh >= 86) & (hh <= 122) & (ss >= 65) & (vv >= 55))
+
+        # 3. Also keep static home-pose arms entering from left/right edges on cam_high
+        edge_arms = np.zeros((h, w), dtype=bool)
+        if cam_name == "cam_high":
+            side = np.zeros((h, w), dtype=bool)
+            side[:, : int(0.18 * w)] = True
+            side[:, int(0.82 * w) :] = True
+            edge_arms = side & ((vv < 48) | white_gripper)
+
+        # 4. Keep frame-0 screwdriver if barely moved (diff against f0 is small)
+        if np.any(screw_f0):
+            f0_diff = np.mean(np.abs(img.astype(np.float32) - orig_frames[0].astype(np.float32)), axis=2)
+            static_screw = screw_f0 & (f0_diff < 20.0)
+        else:
+            static_screw = np.zeros((h, w), dtype=bool)
+
+        protect = moving_fg | masks_c["robot"][i] | blue_cup | yellow_tool | static_screw | edge_arms | border_protect
+        # Clean isolated speckle noise, then add protective halo so diffusion never bleeds onto robot/tools
+        protect_u8 = cv2.morphologyEx(protect.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        protect_u8 = cv2.morphologyEx(protect_u8, cv2.MORPH_CLOSE, k_close)
+        protect_halo = cv2.dilate(protect_u8, k_halo, iterations=1) > 0
+        bg_table[i] = ~protect_halo
+    return bg_table
+
+
+def save_tabletop_mask_preview(orig_bgr: np.ndarray, bg_mask: np.ndarray, out_path: Path, title: str = "") -> None:
+    """Green overlay = editable tabletop sent to WanVACE; natural pixels = strictly frozen."""
+    vis = orig_bgr.astype(np.float32).copy()
+    vis[bg_mask] = vis[bg_mask] * 0.55 + np.array([40, 210, 80], np.float32) * 0.45
+    out = np.clip(vis, 0, 255).astype(np.uint8)
+    if title:
+        cv2.putText(out, title, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), out)
+
+
 def hard_composite_fg(
     bg_bgr: np.ndarray,
     orig_bgr: np.ndarray,
-    robot_mask: np.ndarray,
+    fg_protect_mask: np.ndarray,
     screw_mask: np.ndarray,
     cup_mask: np.ndarray,
     profile: dict[str, Any],
+    object_recolor: bool = True,
 ) -> np.ndarray:
     """
-    Re-applies untouched original robot pixels + LAB-recolored objects strictly on top
-    of the augmented background so physical pixel coordinates stay 100.00% locked.
+    Re-applies protected original pixels strictly on top of the augmented tabletop
+    so robot arms, blue cup, and yellow screwdriver stay 100.00% locked to actions.
     """
-    fg_recolored = orig_bgr.copy()
-    fg_recolored = recolor_lab_masked(fg_recolored, screw_mask, profile.get("screwdriver_lab", {}))
-    fg_recolored = recolor_lab_masked(fg_recolored, cup_mask, profile.get("cup_lab", {}))
+    fg_src = orig_bgr.copy()
+    if object_recolor:
+        fg_src = recolor_lab_masked(fg_src, screw_mask, profile.get("screwdriver_lab", {}))
+        fg_src = recolor_lab_masked(fg_src, cup_mask, profile.get("cup_lab", {}))
 
-    fg_mask = robot_mask | screw_mask | cup_mask
-    soft_fg = cv2.GaussianBlur(fg_mask.astype(np.float32), (3, 3), 0.7)[:, :, None]
-    out = bg_bgr.astype(np.float32) * (1.0 - soft_fg) + fg_recolored.astype(np.float32) * soft_fg
+    soft_fg = cv2.GaussianBlur(fg_protect_mask.astype(np.float32), (5, 5), 1.1)[:, :, None]
+    out = bg_bgr.astype(np.float32) * (1.0 - soft_fg) + fg_src.astype(np.float32) * soft_fg
     out = np.clip(out, 0.0, 255.0).astype(np.uint8)
-    return apply_studio_lighting(out, profile.get("lighting", {}))
+    if object_recolor:
+        return apply_studio_lighting(out, profile.get("lighting", {}))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1025,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sam3_model", type=str, default=None, help="Override SAM 3 HF model ID (default: facebook/sam3)")
     p.add_argument("--sam2_ckpt", type=str, default="/content/checkpoints/sam2.1_hiera_small.pt")
     p.add_argument("--bg_mode", choices=["keep_orig", "pbr_fast", "vace"], default="keep_orig")
+    p.add_argument("--bg_mask_mode", choices=["sam3", "tabletop_protect"], default="tabletop_protect",
+                   help="Mask source for tabletop replacement (tabletop_protect protects arms/cup/screwdriver via median+SAM3)")
+    p.add_argument("--object_recolor", choices=["lab", "none"], default="lab",
+                   help="Set 'none' to change ONLY the tabletop while keeping cup, screwdriver, and arms 100%% original")
     p.add_argument("--vace_model", choices=["1.3b", "14b", "wan22_fun_14b"], default="1.3b")
     p.add_argument("--vace_steps", type=int, default=20)
     p.add_argument("--vace_chunk_frames", type=int, default=49)
@@ -1090,15 +1183,31 @@ def main() -> None:
                 if args.bg_mode == "keep_orig":
                     aug_frames = []
                     for i in tqdm(range(n_frames), desc=f"  [recolor {cam}]", leave=False):
-                        f_out = recolor_lab_masked(orig_frames[i], masks_c["screwdriver"][i], profile.get("screwdriver_lab", {}))
-                        f_out = recolor_lab_masked(f_out, masks_c["cup"][i], profile.get("cup_lab", {}))
+                        f_out = orig_frames[i].copy()
+                        if args.object_recolor == "lab":
+                            f_out = recolor_lab_masked(f_out, masks_c["screwdriver"][i], profile.get("screwdriver_lab", {}))
+                            f_out = recolor_lab_masked(f_out, masks_c["cup"][i], profile.get("cup_lab", {}))
                         aug_frames.append(f_out)
                 elif args.bg_mode == "vace" and vace_pipe is not None:
-                    print(f"  [augment] WanVACE ({args.vace_model}) on {cam} (stride={args.vace_stride}, steps={args.vace_steps})...")
+                    if args.bg_mask_mode == "tabletop_protect":
+                        bg_masks = build_tabletop_only_bg_mask(orig_frames, masks_c, cam_name=cam)
+                    else:
+                        bg_masks = masks_c["bg_table"]
+                    mid_idx = n_frames // 2
+                    save_tabletop_mask_preview(
+                        orig_frames[0], bg_masks[0], ep_dir / "masks" / f"preview_tabletop_{cam}_f0.jpg",
+                        title=f"{cam} f0 editable tabletop (green)",
+                    )
+                    save_tabletop_mask_preview(
+                        orig_frames[mid_idx], bg_masks[mid_idx], ep_dir / "masks" / f"preview_tabletop_{cam}_f{mid_idx}.jpg",
+                        title=f"{cam} f{mid_idx} editable tabletop (green)",
+                    )
+                    np.savez_compressed(ep_dir / "masks" / cam / "tabletop_bg.npz", bg_table=bg_masks.astype(np.uint8))
+                    print(f"  [augment] WanVACE ({args.vace_model}) on {cam} (stride={args.vace_stride}, steps={args.vace_steps}, recolor={args.object_recolor})...")
                     bg_frames = run_vace_masked_bg(
                         pipe=vace_pipe,
                         frames_bgr=orig_frames,
-                        bg_masks=masks_c["bg_table"],
+                        bg_masks=bg_masks,
                         prompt=profile["vace_prompt"],
                         negative_prompt=profile["vace_negative"],
                         chunk_frames=args.vace_chunk_frames,
@@ -1108,16 +1217,22 @@ def main() -> None:
                     )
                     aug_frames = [
                         hard_composite_fg(
-                            bg_frames[i], orig_frames[i], masks_c["robot"][i], masks_c["screwdriver"][i], masks_c["cup"][i], profile
+                            bg_frames[i], orig_frames[i], ~bg_masks[i], masks_c["screwdriver"][i], masks_c["cup"][i],
+                            profile, object_recolor=(args.object_recolor == "lab"),
                         )
                         for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
                     ]
                 else:
+                    if args.bg_mask_mode == "tabletop_protect":
+                        bg_masks = build_tabletop_only_bg_mask(orig_frames, masks_c, cam_name=cam)
+                    else:
+                        bg_masks = masks_c["bg_table"]
                     tex = make_procedural_tabletop(profile["bg_style"], h, w, seed=100 + ep_id)
-                    bg_frames = [blend_pbr_tabletop(orig_frames[i], masks_c["bg_table"][i], tex) for i in range(n_frames)]
+                    bg_frames = [blend_pbr_tabletop(orig_frames[i], bg_masks[i], tex) for i in range(n_frames)]
                     aug_frames = [
                         hard_composite_fg(
-                            bg_frames[i], orig_frames[i], masks_c["robot"][i], masks_c["screwdriver"][i], masks_c["cup"][i], profile
+                            bg_frames[i], orig_frames[i], ~bg_masks[i], masks_c["screwdriver"][i], masks_c["cup"][i],
+                            profile, object_recolor=(args.object_recolor == "lab"),
                         )
                         for i in tqdm(range(n_frames), desc=f"  [composite {cam}]", leave=False)
                     ]
