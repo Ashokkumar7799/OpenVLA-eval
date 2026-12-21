@@ -18,8 +18,12 @@
     "rotate_cw90_cams": [],
     "concept_prompts": {
       "cup": ["blue cup"],
-      "screwdriver": ["screwdriver"],
+      "screwdriver": ["yellow screwdriver"],
       "robot": ["robotic arm"]
+    },
+    "max_instance_area_frac": {
+      "cam_high": {"cup": 0.08, "screwdriver": 0.015, "robot": 0.65},
+      "default": {"cup": 0.25, "screwdriver": 0.06, "robot": 0.65}
     }
   },
   "sam2": {

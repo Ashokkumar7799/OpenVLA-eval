@@ -372,17 +372,24 @@ def load_sam3_video_model(model_id: str, device: str = "cuda"):
         ) from exc
 
 
-def _union_sam3_masks(raw_masks: Any, target_h: int, target_w: int) -> np.ndarray | None:
-    """Converts SAM 3 postprocessed mask output into a single (H, W) bool mask."""
+def _union_sam3_masks(
+    raw_masks: Any,
+    target_h: int,
+    target_w: int,
+    max_area_px: int | None = None,
+    scores: Any = None,
+    min_score: float = 0.0,
+) -> tuple[np.ndarray | None, int]:
+    """Converts SAM 3 postprocessed instance masks into a single (H, W) bool mask with area/score filtering."""
     if raw_masks is None:
-        return None
+        return None, 0
     import torch
 
     if isinstance(raw_masks, torch.Tensor):
         arr = raw_masks.detach().float().cpu().numpy()
     elif isinstance(raw_masks, (list, tuple)):
         if len(raw_masks) == 0:
-            return None
+            return None, 0
         parts = []
         for item in raw_masks:
             if isinstance(item, torch.Tensor):
@@ -394,15 +401,38 @@ def _union_sam3_masks(raw_masks: Any, target_h: int, target_w: int) -> np.ndarra
         arr = np.asarray(raw_masks, dtype=np.float32)
 
     if arr.size == 0:
-        return None
+        return None, 0
     if arr.ndim == 4:
         arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
     elif arr.ndim == 2:
         arr = arr[None, :, :]
-    union = (arr > 0.5).any(axis=0)
-    if union.shape != (target_h, target_w):
-        union = cv2.resize(union.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST) > 0
-    return union.astype(bool)
+
+    score_arr = None
+    if scores is not None:
+        if isinstance(scores, torch.Tensor):
+            score_arr = scores.detach().float().cpu().numpy().reshape(-1)
+        else:
+            score_arr = np.asarray(scores, dtype=np.float32).reshape(-1)
+
+    kept = []
+    rejected = 0
+    for i in range(arr.shape[0]):
+        if score_arr is not None and i < len(score_arr) and score_arr[i] < min_score:
+            rejected += 1
+            continue
+        inst = arr[i] > 0.5
+        if inst.shape != (target_h, target_w):
+            inst = cv2.resize(inst.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST) > 0
+        if max_area_px is not None and int(inst.sum()) > max_area_px:
+            rejected += 1
+            continue
+        if np.any(inst):
+            kept.append(inst)
+
+    if not kept:
+        return None, rejected
+    union = np.logical_or.reduce(kept).astype(bool)
+    return union, rejected
 
 
 def run_sam3_video_segment(
@@ -414,6 +444,7 @@ def run_sam3_video_segment(
     cfg: dict[str, Any],
     device: str = "cuda",
     target_groups: tuple[str, ...] = ("cup", "screwdriver"),
+    base_masks: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """Runs Meta SAM 3 text-prompted concept segmentation & tracking across all frames."""
     import torch
@@ -429,17 +460,27 @@ def run_sam3_video_segment(
         video_rgb = [cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in frames_bgr]
 
     concept_prompts: dict[str, list[str]] = cfg["sam3"]["concept_prompts"]
-    masks_out = {
-        "robot": np.zeros((num_frames, h, w), dtype=bool),
-        "screwdriver": np.zeros((num_frames, h, w), dtype=bool),
-        "cup": np.zeros((num_frames, h, w), dtype=bool),
-    }
+    area_cfg = cfg.get("sam3", {}).get("max_instance_area_frac", {})
+    cam_area_fracs = area_cfg.get(cam_name, area_cfg.get("default", {}))
+
+    if base_masks is not None:
+        masks_out = {k: base_masks[k].copy() for k in ("robot", "screwdriver", "cup")}
+        for g in target_groups:
+            masks_out[g] = np.zeros((num_frames, h, w), dtype=bool)
+    else:
+        masks_out = {
+            "robot": np.zeros((num_frames, h, w), dtype=bool),
+            "screwdriver": np.zeros((num_frames, h, w), dtype=bool),
+            "cup": np.zeros((num_frames, h, w), dtype=bool),
+        }
 
     for group_name in target_groups:
         prompts = concept_prompts.get(group_name, [])
+        max_frac = float(cam_area_fracs.get(group_name, 0.5))
+        max_area_px = int(max_frac * h * w)
         for text_prompt in prompts:
             t0 = time.perf_counter()
-            print(f"    [SAM3] {cam_name} | concept='{text_prompt}' -> {group_name} ({num_frames} frames)")
+            print(f"    [SAM3] {cam_name} | concept='{text_prompt}' -> {group_name} (max_area={max_area_px}px, {num_frames} frames)")
             with torch.inference_mode():
                 session = processor.init_video_session(
                     video=video_rgb,
@@ -450,6 +491,7 @@ def run_sam3_video_segment(
                 )
                 session = processor.add_text_prompt(inference_session=session, text=text_prompt)
                 hits = 0
+                total_rejected = 0
                 for model_outputs in model.propagate_in_video_iterator(
                     inference_session=session,
                     max_frame_num_to_track=num_frames,
@@ -459,23 +501,45 @@ def run_sam3_video_segment(
                         continue
                     processed = processor.postprocess_outputs(session, model_outputs)
                     raw_m = processed.get("masks") if isinstance(processed, dict) else getattr(processed, "masks", None)
+                    raw_s = processed.get("scores") if isinstance(processed, dict) else getattr(processed, "scores", None)
                     uh, uw = (w, h) if rotate_cw90 else (h, w)
-                    m_bool = _union_sam3_masks(raw_m, uh, uw)
+                    m_bool, rej = _union_sam3_masks(raw_m, uh, uw, max_area_px=max_area_px, scores=raw_s)
+                    total_rejected += rej
                     if m_bool is not None:
                         if rotate_cw90:
                             m_bool = cv2.rotate(m_bool.astype(np.uint8), cv2.ROTATE_90_COUNTERCLOCKWISE) > 0
                         if np.any(m_bool):
                             masks_out[group_name][f_idx] |= m_bool
                             hits += 1
-            print(f"      -> detected on {hits}/{num_frames} frames in {time.perf_counter() - t0:.1f}s")
+            print(f"      -> detected on {hits}/{num_frames} frames (rejected_blobs={total_rejected}) in {time.perf_counter() - t0:.1f}s")
             del session
             gc.collect()
             if device.startswith("cuda"):
                 torch.cuda.empty_cache()
 
-    # Enforce strict disjoint precedence: screwdriver > cup > robot (tiny tool pixels win)
-    masks_out["cup"] &= ~masks_out["screwdriver"]
-    masks_out["robot"] &= ~(masks_out["screwdriver"] | masks_out["cup"])
+    # Keep robot intact; only exclude cup overlap from screwdriver & screwdriver/cup from bg_table
+    masks_out["screwdriver"] &= ~masks_out["cup"]
+
+    # Clean tiny edge slivers (< 40 px) per frame for cup/screwdriver
+    for g in target_groups:
+        if g not in ("cup", "screwdriver"):
+            continue
+        for f_idx in range(num_frames):
+            m = masks_out[g][f_idx]
+            if not np.any(m):
+                continue
+            num_l, lbl, st, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+            clean = np.zeros_like(m)
+            for li in range(1, num_l):
+                if int(st[li, cv2.CC_STAT_AREA]) >= 40:
+                    clean |= (lbl == li)
+            masks_out[g][f_idx] = clean
+
+    # Log mask area stability QA immediately
+    for g in ("cup", "screwdriver", "robot"):
+        areas = masks_out[g].sum(axis=(1, 2))
+        if areas.max() > 0:
+            print(f"    [MASK QA] {cam_name} {g:11s} | f0={int(areas[0]):5d} | med={int(np.median(areas)):5d} | max={int(areas.max()):5d} (at f{int(areas.argmax())})")
 
     bg = np.zeros((num_frames, h, w), dtype=bool)
     kernel = np.ones((11, 11), np.uint8)
@@ -879,6 +943,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq_offload", action="store_true", help="Use sequential CPU offload for tightest VRAM")
     p.add_argument("--max_frames", type=int, default=400, help="Frames per episode (default 400 = full 8.0s @ 50Hz)")
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--merge_masks", action="store_true", help="Re-run only --target_groups and keep other cached masks in masks.npz")
     return p.parse_args()
 
 
@@ -944,12 +1009,18 @@ def main() -> None:
                 mdir = ep_dir / "masks" / cam
                 mdir.mkdir(parents=True, exist_ok=True)
                 out_npz = mdir / "masks.npz"
-                if out_npz.exists() and not args.overwrite:
+                if out_npz.exists() and not args.overwrite and not args.merge_masks:
                     data = np.load(out_npz)
                     masks_c = {k: data[k].astype(bool) for k in ("robot", "screwdriver", "cup", "bg_table")}
                     print(f"  [segment] Reusing cached masks: {out_npz}")
                 elif args.seg_backend == "sam3":
                     import torch
+
+                    base_m = None
+                    if args.merge_masks and out_npz.exists():
+                        d_old = np.load(out_npz)
+                        base_m = {k: d_old[k].astype(bool) for k in ("robot", "screwdriver", "cup")}
+                        print(f"  [segment] Merging {list(target_groups)} into cached {out_npz}...")
 
                     dev = "cuda" if torch.cuda.is_available() else "cpu"
                     if sam3_bundle is None:
@@ -958,7 +1029,8 @@ def main() -> None:
                     s_model, s_proc, s_dtype = sam3_bundle
                     print(f"  [segment] SAM 3 tracking {cam} ({n_frames} frames on {dev}, targets={list(target_groups)})...")
                     masks_c = run_sam3_video_segment(
-                        s_model, s_proc, s_dtype, cam_frame_paths[cam], cam, cfg, device=dev, target_groups=target_groups
+                        s_model, s_proc, s_dtype, cam_frame_paths[cam], cam, cfg, device=dev,
+                        target_groups=target_groups, base_masks=base_m,
                     )
                     np.savez_compressed(out_npz, **{k: v.astype(np.uint8) for k, v in masks_c.items()})
                 elif args.seg_backend == "sam2":
